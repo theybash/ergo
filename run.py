@@ -21,8 +21,8 @@ import os
 import signal
 import threading
 
-from commandcenter import (broker, config, cron, inbox, logs, server, servers, status, telegram,
-                           watch)
+from commandcenter import (broker, config, cron, inbox, logs, server, servers, starter, status,
+                           telegram, watch)
 
 
 def main():
@@ -30,6 +30,8 @@ def main():
     logs.setup()
     log = logs.get("daemon")
 
+    # A new house gets its assistant and creator before anything can ask for them.
+    starter.seed()
     httpd = server.serve()
     stop = threading.Event()
 

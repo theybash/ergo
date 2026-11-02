@@ -123,11 +123,19 @@ ERGO_KEY_PASSWORD=...
 
 Then `cd android && ./release.sh`. It writes `out/ergo.apk`. Without a key, it stops and says so.
 
-## Your first agent
+## Your first agents
 
-Make a folder for the agent, for example `~/ergo/helper`, and put a `CLAUDE.md` in it that says
-what the agent is for. In the console, press **+** on the Fleet screen, give it a name and that
-folder. Then open its chat and write to it.
+Ergo starts with two agents, made on the first start:
+
+- **Assistant** (`~/ergo/assistant`): the home agent. Voice notes from the phone, Telegram
+  messages, alarms and tasks with no other owner go to it.
+- **Creator** (`~/ergo/creator`): makes new agents for you. Tell it what you want an agent for.
+
+Each one's `CLAUDE.md` is in its folder. Change it to suit you.
+
+To make an agent yourself: make a folder, for example `~/ergo/helper`, and put a `CLAUDE.md` in
+it that says what the agent is for. In the console, press **+** on the Fleet screen, give it a
+name and that folder. Then open its chat and write to it.
 
 Ergo starts every agent with Claude Code's permission mode `bypassPermissions` by default, so an
 agent can run commands in its folder without asking. Change it per agent in the console, or for
