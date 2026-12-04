@@ -1,9 +1,10 @@
 # Ergo
 
-Ergo runs a small team of Claude Code agents on your Linux laptop, and lets you work with them
-from your phone.
+Ergo runs a small team of AI agents on your Linux laptop, and lets you work with them from your
+phone. An agent runs on Claude Code, on OpenAI's Codex CLI, or on OpenCode, and you can mix them
+in one team.
 
-Each agent is one Claude Code conversation in its own folder. Ergo keeps them running, wakes them
+Each agent is one conversation in its own folder, on the engine you chose for it. Ergo keeps them running, wakes them
 on a schedule, lets them hand work to each other, and shows them all in one console: in a browser
 on the laptop, or in the Ergo app on your Android phone. Agents can post to a feed, put tasks on
 your list, ring an alarm on your phone, or call you.
@@ -16,8 +17,10 @@ your list, ring an alarm on your phone, or call you.
 - Python 3.12 or later, with `psutil`, `ptyprocess` and `Pillow`. On Ubuntu or Debian:
   `sudo apt install python3-psutil python3-ptyprocess python3-pil`.
 - Node.js 20 or later, to build the web app.
-- [Claude Code](https://docs.claude.com/claude-code), installed and signed in. Your agents run on
-  your own Claude account.
+- At least one engine, installed and signed in. Your agents run on your own accounts.
+  - [Claude Code](https://docs.claude.com/claude-code), the default engine.
+  - [Codex CLI](https://github.com/openai/codex), signed in with ChatGPT, for Codex agents.
+  - [OpenCode](https://opencode.ai) 2.x, for OpenCode agents.
 - [Tailscale](https://tailscale.com), on the laptop and on your phone, to reach Ergo from the phone.
 
 ## Install
@@ -129,6 +132,18 @@ Make a folder for the agent, for example `~/ergo/helper`, and put a `CLAUDE.md` 
 what the agent is for. In the console, press **+** on the Fleet screen, give it a name and that
 folder. Then open its chat and write to it.
 
+That agent runs on Claude Code. For Codex or OpenCode, give the engine when you make it:
+
+```bash
+curl -X POST http://127.0.0.1:8080/api/agents -H 'Content-Type: application/json' \
+  -d '{"name": "helper", "cwd": "~/ergo/helper", "engine": "codex"}'
+```
+
+Every engine reads the same instructions: Codex and OpenCode read `AGENTS.md`, and when a folder
+has none, Ergo gives them its `CLAUDE.md`. Every engine gets Ergo's own tools (the feed, tasks,
+alarms, jobs and the others), so an agent works the same whichever engine it runs on. Change a
+Codex agent's model on the Config screen.
+
 Ergo starts every agent with Claude Code's permission mode `bypassPermissions` by default, so an
 agent can run commands in its folder without asking. Change it per agent in the console, or for
 all agents with `PLATFORM_PERMISSION_MODE=acceptEdits`.
@@ -139,7 +154,7 @@ all agents with `PLATFORM_PERMISSION_MODE=acceptEdits`.
 ./test.sh
 ```
 
-No packages beyond the three above. The suite never starts a real Claude Code, and never reaches
+No packages beyond the three above. The suite never starts a real Claude Code, Codex or OpenCode, and never reaches
 Telegram, OpenAI or your phone.
 
 ## More
