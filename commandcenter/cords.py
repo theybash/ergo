@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 
-from . import broker, config, logs, registry, transcript, untrusted
+from . import broker, config, logs, mailbox, registry, transcript, untrusted
 
 log = logs.get(__name__)
 
@@ -67,7 +67,7 @@ def get(cord_id):
 
 # -- the one primitive -----------------------------------------------------------
 
-def ask(agent_id, prompt, timeout=300.0, working_limit=None, whole=False):
+def ask(agent_id, prompt, timeout=300.0, working_limit=None, whole=False, cancel_held=False):
     """Give an agent a message and wait for its reply. Returns the text, or nothing.
 
     The reply is read from the session file rather than the terminal, because the terminal has
@@ -78,12 +78,12 @@ def ask(agent_id, prompt, timeout=300.0, working_limit=None, whole=False):
     if not rec:
         return None
     before = transcript.summary(rec)["turns"]
-
-    # wake=True, and checked against "sent" rather than truthiness. A held message is not a
-    # delivered one, and a cord waiting for an answer that is sitting in a mailbox would wait for
-    # ever.
-    if broker.send(agent_id, prompt, wake=True) != "sent":
-        return None
+    # Claude's session file shows each prompt it was given, so the reply is counted from the
+    # message's own line. A message to a busy agent waits, and counting from the send took the
+    # end of the turn already running as the answer. Codex and OpenCode files are read without
+    # their prompts, so those still count from the send.
+    anchored = (rec.get("engine") or "claude") == "claude"
+    mark = transcript.heard_count(rec) if anchored else 0
 
     # With a working limit, the wait ends at the timeout only for an agent that is not working.
     # An agent that is still working on the answer gets up to the working limit. An agent can
@@ -91,13 +91,44 @@ def ask(agent_id, prompt, timeout=300.0, working_limit=None, whole=False):
     # Without one, the timeout is hard, which a voice call and a job's own timeout need.
     working_limit = max(timeout, working_limit or timeout)
     started = time.time()
+
+    # wake=True, and checked against "sent" rather than truthiness. A held message is not yet a
+    # delivered one. It is held when the agent is busy, and a caller always is: it places the
+    # call from inside its own turn. On 5 Nov Research called Ada, its opening was held, and the
+    # call failed at once with nothing said; the opening reached Research a moment later and went
+    # nowhere. So a held message is waited for: the urgent hold goes in when the turn ends, and
+    # the count starts from there, so the turn that placed the call is not read as the answer.
+    got = broker.send(agent_id, prompt, wake=True)
+    if got not in ("held", "sent"):
+        return None
+    try:
+        if got == "held" and not anchored:
+            while mailbox.waiting(agent_id, everything=True):
+                time.sleep(0.5)
+                if time.time() - started >= working_limit or not broker.awake(agent_id):
+                    return None
+            rec = registry.get(agent_id) or rec
+            before = transcript.summary(rec)["turns"]
+        return _wait_for_reply(agent_id, prompt, before, mark, anchored, whole,
+                               started, timeout, working_limit)
+    finally:
+        if got == "held" and cancel_held:
+            broker.withdraw_held(agent_id, prompt)
+
+
+def _wait_for_reply(agent_id, prompt, before, mark, anchored, whole, started, timeout,
+                    working_limit):
     while True:
         time.sleep(1.0)
         rec = registry.get(agent_id)
         if not rec:
             return None
+        if anchored:
+            at = transcript.heard_after(rec, mark, prompt)
+            if at is not None:
+                before, anchored = at, False
         now = transcript.summary(rec)
-        if now["turns"] > before:
+        if not anchored and now["turns"] > before:
             # Whichever engine the agent is running. A reply can arrive in pieces: the agent
             # speaks, uses a tool, speaks again. Wait for it to fall quiet so the last message is
             # the finished thought. A terminal is quiet when it stops drawing, and a chat engine
@@ -160,9 +191,15 @@ def transfer(from_id, to_id, instruction):
         f"{instruction.strip()}\n\n"
         + untrusted.wrap(f"{a['name']}'s last message", payload)
     )
-    ok = broker.send(to_id, prompt, wake=False) == "sent"
+    # A busy receiver gets it in its mailbox, and it arrives when the turn ends. That is not a
+    # failure: calling it one made the sender resend, and the receiver got it twice.
+    # wake=True wakes nobody here (both are checked awake above). It marks a held message
+    # urgent, and only an urgent one goes in when the turn ends; a quiet one waited for the
+    # receiver's next message, which could be hours.
+    got = broker.send(to_id, prompt, wake=True)
+    ok = got in ("sent", "held")
 
-    cord["state"] = "completed" if ok else "failed"
+    cord["state"] = "completed" if got == "sent" else "held" if ok else "failed"
     cord["finished"] = time.time()
     cord["messages"] = [{"role": "payload", "text": payload}]
     _log({"ts": cord["created"], "kind": "transfer", "from": from_id, "to": to_id,
@@ -238,6 +275,54 @@ def call(from_id, to_id, instruction, budget=None):
     return dict(cord)
 
 
+# A call from a scheduled job. The caller's turns of a call go to the agent's own chat, because
+# that is the only session the daemon can type into. A job runs in a fresh session of its own, so
+# its call opened in the day chat, the day chat talked to the callee, and the job never heard the
+# answer: Researcher's 20:50 run on 12 Nov "asked Ada on cord d72381bcf6fb ... no reply in this run".
+# From a job, a call is one question, and the answer comes back as the tool's result.
+QUESTION_WAIT = 480.0
+
+QUESTION_BRIEF = (
+    "[a question from {caller}'s scheduled run, over a cord]\n\n"
+    "Answer directly and completely in one message. Your reply goes back to that run, not to "
+    "the owner, and the run cannot ask a follow-up.\n\n"
+)
+
+
+def question(from_id, to_id, instruction, job=None):
+    """Ask one question for a job and wait for the answer. Returns the finished cord."""
+    a, b = registry.get(from_id), registry.get(to_id)
+    if not a or not b:
+        raise KeyError("no such agent")
+    if from_id == to_id:
+        raise ValueError("a cord needs two different agents")
+    if not broker.awake(to_id):
+        raise RuntimeError(f"{to_id} is asleep; wake it first")
+    cord = {
+        "id": uuid.uuid4().hex[:12],
+        "kind": "question",
+        "from": from_id, "to": to_id, "job": job,
+        "instruction": instruction,
+        "state": "running",
+        "budget": 2,
+        "used": 1,
+        "summary": None,
+        "created": time.time(),
+        "messages": [{"role": from_id, "text": instruction, "ts": time.time()}],
+    }
+    with _lock:
+        _cords[cord["id"]] = cord
+    _emit("cord.started", cord)
+    reply = ask(to_id, QUESTION_BRIEF.format(caller=a["name"]) + instruction,
+                timeout=QUESTION_WAIT, whole=True)
+    if reply is None:
+        _finish(cord, "failed")
+    else:
+        _spend(cord, to_id, reply)
+        _finish(cord, "completed", reply)
+    return dict(cord)
+
+
 def _spend(cord, role, text):
     cord["used"] += 1
     cord["messages"].append({"role": role, "text": text, "ts": time.time()})
@@ -259,16 +344,29 @@ def _forget_soon(cord_id, after=20.0):
     threading.Thread(target=drop, name=f"cord-drop-{cord_id}", daemon=True).start()
 
 
-def _finish(cord, state):
+_finishing = threading.Lock()
+
+
+def _finish(cord, state, summary=None):
+    """Finish a call once. True when this call to it did the finishing.
+
+    A call stopped from the console was finished again by its own thread when the agent it was
+    waiting on answered, which logged it twice and overwrote his summary and "completed"."""
+    with _finishing:
+        if cord.get("finished"):
+            return False
+        cord["state"] = state
+        cord["finished"] = time.time()
+        if summary is not None:
+            cord["summary"] = summary
     log.info("cord %s %s -> %s finished as %s after %d messages",
              cord["id"], cord["from"], cord["to"], state, cord.get("used", 0))
-    cord["state"] = state
-    cord["finished"] = time.time()
-    _log({"ts": cord["created"], "kind": "call", "from": cord["from"], "to": cord["to"],
+    _log({"ts": cord["created"], "kind": cord.get("kind") or "call", "from": cord["from"], "to": cord["to"],
           "instruction": cord["instruction"], "state": state, "used": cord["used"],
           "summary": cord["summary"]})
     _emit("cord.finished", dict(cord))
     _forget_soon(cord["id"])
+    return True
 
 
 def _run_call(cord, a, b):
@@ -277,6 +375,8 @@ def _run_call(cord, a, b):
         opening = CALLER_BRIEF.format(callee=b["name"], instruction=cord["instruction"].strip(),
                                       budget=cord["budget"])
         turn = ask(caller, opening, working_limit=CALL_WAIT, whole=True)
+        if cord["state"] != "running":
+            return
         if turn is None:
             return _finish(cord, "failed")
         out_of_budget = _spend(cord, caller, turn)
@@ -305,6 +405,10 @@ def _run_call(cord, a, b):
 
             reply = ask(callee, CALLEE_BRIEF.format(caller=a["name"], budget=cord["budget"])
                         + turn, working_limit=CALL_WAIT, whole=True)
+            # Stopped from the console while the callee was answering: the call is over, and
+            # its answer goes nowhere.
+            if cord["state"] != "running":
+                return
             if reply is None:
                 return _finish(cord, "failed")
             heard_back = True
@@ -316,6 +420,8 @@ def _run_call(cord, a, b):
             turn = ask(caller, f"[{b['name']} answered]\n\n"
                                + untrusted.wrap(f"{b['name']}, the agent you called", reply),
                        working_limit=CALL_WAIT, whole=True)
+            if cord["state"] != "running":
+                return
             if turn is None:
                 return _finish(cord, "failed")
             out_of_budget = _spend(cord, caller, turn)
@@ -330,9 +436,9 @@ def hangup(cord_id, summary):
         cord = _cords.get(cord_id)
     if not cord or cord["state"] != "running":
         return False
-    cord["summary"] = summary
-    _finish(cord, "completed")
-    return True
+    # The summary is set inside the finish, so a call that ended on its own a moment earlier
+    # keeps its own summary, and the stop button says it did nothing.
+    return _finish(cord, "completed", summary)
 
 
 def reset():

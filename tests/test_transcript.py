@@ -21,6 +21,17 @@ class Reading(Case):
                          [("operator", "hello"), ("agent", "hi back")])
         self.assertTrue(all(r["kind"] == "text" for r in rows))
 
+    def test_context_now_is_the_newest_request_not_the_sum(self):
+        # 23 Nov 2026: the + menu shows how full the window is. Two requests of 300k and 400k
+        # mean 400k in the window now, not 700k.
+        rec = self.agent("box")
+        first, second = self.said("one"), self.said("two")
+        first["message"].update(model="claude-opus-5-5", usage={"input_tokens": 1000, "cache_read_input_tokens": 299000})
+        second["message"].update(model="claude-opus-5-5", usage={"input_tokens": 2000, "cache_creation_input_tokens": 8000, "cache_read_input_tokens": 390000})
+        self.transcript_for(rec, [first, second])
+        facts = transcript.summary(rec)
+        self.assertEqual((facts["context_now"], facts["context_window"]), (400000, 1000000))
+
     def test_claude_codes_own_notes_are_not_the_operator_speaking(self):
         """After a Read of an image Claude Code writes an isMeta user row about the scaling."""
         rec = self.agent("box")
@@ -186,3 +197,48 @@ class Reading(Case):
                                   {"type": "last-prompt", "text": "x"},
                                   self.said("only this")])
         self.assertEqual([r["text"] for r in transcript.recent(rec)], ["only this"])
+
+
+class FirstLoad(Case):
+    def test_replacing_a_transcript_during_refresh_never_mixes_sessions(self):
+        import json
+        from unittest.mock import patch
+
+        rec = self.agent("box")
+        path = self.transcript_for(rec, [self.said("Old reply")])
+        reader = transcript.Reader(rec).refresh(rec)
+        with path.open("a") as stream:
+            stream.write(json.dumps(self.said("Old pending " * 100)) + "\n")
+
+        replacement = path.with_suffix(".new")
+        replacement.write_text("\n".join(json.dumps(self.said(text)) for text in
+                                         ("First replacement reply", "Second replacement reply")) + "\n")
+
+        def open_after_replace(name, mode):
+            replacement.replace(path)
+            return open(name, mode)
+
+        with patch.object(transcript, "open", side_effect=open_after_replace, create=True):
+            reader.refresh(rec)
+        self.assertEqual([text for _, text in reader.said],
+                         ["First replacement reply", "Second replacement reply"])
+
+    def test_a_partial_row_finishes_after_the_first_summary_read(self):
+        import json
+
+        rec = self.agent("box")
+        path = self.transcript_for(rec, [])
+        reply = json.dumps({"type": "assistant", "message": {
+            "content": [{"type": "text", "text": "A complete answer."}]}})
+        path.write_text(reply[:20])
+        self.assertEqual(transcript.summary(rec)["turns"], 0)
+        with path.open("a") as stream:
+            stream.write(reply[20:] + "\n")
+        self.assertEqual(transcript.summary(rec)["last_message"], "A complete answer.")
+        self.assertEqual(transcript.summary(rec)["turns"], 1)
+
+        replacement = path.with_suffix(".new")
+        replacement.write_text(json.dumps(self.said("The replaced session.")) + "\n")
+        replacement.replace(path)
+        self.assertEqual(transcript.summary(rec)["last_message"], "The replaced session.")
+        self.assertEqual(transcript.summary(rec)["turns"], 1)

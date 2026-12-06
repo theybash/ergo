@@ -4,7 +4,9 @@ The CLI is never actually run here. `_probe` is the seam: a test that shelled ou
 whether this laptop has Claude Code installed, and it would be slow.
 """
 
+import threading
 import time
+from unittest.mock import patch
 
 from commandcenter import live
 from tests.harness import Case
@@ -95,3 +97,27 @@ class Reading(Case):
         self.rows = [{"sessionId": rec["session_id"], "status": "busy", "name": "box"}]
         self.assertEqual(live.status_of(rec), "busy")
         self.assertIsNone(live.status_of({"session_id": "nothing"}))
+
+    def test_a_slow_probe_does_not_block_the_console_and_pauses_after_failure(self):
+        rec = self.agent("box")
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow():
+            entered.set()
+            release.wait(3)
+            raise TimeoutError("test probe timed out")
+
+        with patch.object(live, "_probe", side_effect=slow) as probe:
+            try:
+                self.assertTrue(live.console_working(rec, Fake(working=True)))
+                self.assertTrue(entered.wait(1))
+                start = time.monotonic()
+                self.assertFalse(live.console_working(rec, Fake()))
+                self.assertLess(time.monotonic() - start, 0.25)
+            finally:
+                release.set()
+                self.assertTrue(live._refreshing.acquire(timeout=3))
+                live._refreshing.release()
+            self.assertTrue(live.console_working(rec, Fake(working=True)))
+            self.assertEqual(probe.call_count, 1)

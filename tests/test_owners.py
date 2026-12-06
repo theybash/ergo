@@ -1,11 +1,23 @@
 """Task owners: a change to a hot task wakes its owner with a report;
 any other change waits for the owner's next message; the owner is not told of its own change."""
 
-from commandcenter import clock, owners, tasks
+import threading
+from unittest.mock import patch
+
+from commandcenter import broker, clock, owners, tasks
 from tests.harness import Case
 
 
 class Reports(Case):
+    def test_a_rejected_hot_report_waits_for_the_owners_next_turn(self):
+        queued = threading.Event()
+        with patch.object(broker, "send", return_value=False) as send:
+            with patch.object(broker, "leave", side_effect=lambda *_: queued.set()) as leave:
+                owners._deliver("scout", "task changed", hot=True)
+                self.assertTrue(queued.wait(2))
+                send.assert_called_once_with("scout", "task changed", wake=True)
+                leave.assert_called_once_with("scout", "task changed")
+
     def test_hot_wakes_far_waits_own_change_is_silent(self):
         self.agent("scout")
         sent = []

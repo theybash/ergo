@@ -18,6 +18,8 @@ worse than one that says something imperfect.
 """
 
 import json
+import os
+import signal
 import subprocess
 import threading
 import time
@@ -27,44 +29,63 @@ from .terminal import clean_env
 
 log = logs.get(__name__)
 
-PROBE = [config.CLAUDE_BIN, "agents", "--json"]
 TIMEOUT = 4.0
 MIN_AGE = 1.5
+FAIL_PAUSE = 30.0
+STALE_LIMIT = 5.0
 
 _lock = threading.Lock()
 _cached = None
 _cached_at = 0.0
 _warned = False
+_retry_at = 0.0
+_refreshing = threading.Lock()
 
 
 def _probe():
     """Ask the CLI. Replaced in tests, which is why it is its own function."""
-    out = subprocess.run(PROBE, capture_output=True, text=True, timeout=TIMEOUT,
-                         env=clean_env())
-    if out.returncode != 0:
-        raise RuntimeError((out.stderr or "").strip()[:200] or f"exit {out.returncode}")
-    return json.loads(out.stdout or "[]")
+    argv = [config.CLAUDE_BIN, "agents", "--json"]
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, env=clean_env(), start_new_session=True) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            raise
+    if proc.returncode != 0:
+        raise RuntimeError((stderr or "").strip()[:200] or f"exit {proc.returncode}")
+    return json.loads(stdout or "[]")
 
 
 def sessions(max_age=MIN_AGE):
     """Every live session Claude Code knows about, by session id. Empty if it cannot be asked."""
-    global _cached, _cached_at, _warned
+    global _cached, _cached_at, _warned, _retry_at
     with _lock:
-        if _cached is not None and (time.time() - _cached_at) < max_age:
+        now = time.monotonic()
+        if _cached is not None and (now < _retry_at or now - _cached_at < max_age):
             return _cached
         try:
             rows = _probe()
             _cached = {row.get("sessionId"): row for row in rows if row.get("sessionId")}
             _warned = False
+            _retry_at = 0.0
         except Exception as exc:
             # Said once, not on every refresh. A missing CLI is a permanent condition and would
             # otherwise fill the log at one line per two seconds.
             if not _warned:
                 _warned = True
-                log.warning("cannot read live status from `%s`: %s; falling back to the terminal",
-                            " ".join(PROBE), exc)
+                if isinstance(exc, FileNotFoundError) and config.CLAUDE_BIN == "claude":
+                    log.info("Claude CLI is unavailable. Using status from Ergo-managed sessions")
+                else:
+                    log.warning("cannot read live status from `%s`: %s. Using Ergo-managed status",
+                                f"{config.CLAUDE_BIN} agents --json", exc)
             _cached = {}
-        _cached_at = time.time()
+            _retry_at = time.monotonic() + FAIL_PAUSE
+        _cached_at = time.monotonic()
         return _cached
 
 
@@ -86,8 +107,32 @@ def working(rec, term):
     return bool(term and term.working())
 
 
+def console_working(rec, engine):
+    """Use the cached result in the console and refresh without blocking a response."""
+    now = time.monotonic()
+    if now >= _retry_at and now - _cached_at >= MIN_AGE and _refreshing.acquire(blocking=False):
+        try:
+            threading.Thread(target=_refresh, name="agent-status", daemon=True).start()
+        except Exception:
+            _refreshing.release()
+            raise
+    cached = _cached
+    if cached and now - _cached_at <= STALE_LIMIT:
+        row = cached.get(rec.get("session_id"))
+        if row is not None and row.get("status") is not None:
+            return row["status"] == "busy"
+    return bool(engine and engine.working())
+
+
+def _refresh():
+    try:
+        sessions()
+    finally:
+        _refreshing.release()
+
+
 def reset():
     """Forget the cached answer. For tests."""
-    global _cached, _cached_at, _warned
+    global _cached, _cached_at, _warned, _retry_at
     with _lock:
-        _cached, _cached_at, _warned = None, 0.0, False
+        _cached, _cached_at, _warned, _retry_at = None, 0.0, False, 0.0

@@ -436,7 +436,7 @@ class Pings(InboxCase):
 class BriefMode(InboxCase):
     def setUp(self):
         super().setUp()
-        config.OPENAI_KEY = "sk-not-a-real-key-0123456789"
+        config.OPENAI_KEY = "test-voice-authorization"
         self.opened = []
         real = voice.post_json
 

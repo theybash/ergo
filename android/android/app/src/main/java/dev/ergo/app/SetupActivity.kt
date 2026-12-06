@@ -52,7 +52,7 @@ class SetupActivity : AppCompatActivity() {
                 error.text = "That is not an address. Use http:// or https://, a host, and a port if needed."
             } else {
                 Daemon.save(url)
-                startActivity(Intent(this, MainActivity::class.java)
+                startActivity(Intent(this, ConsoleActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
                 finish()
             }

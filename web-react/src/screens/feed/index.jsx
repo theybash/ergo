@@ -1,5 +1,4 @@
-/* The feed (from user feedback: "X-style is good ... a standardized feed feature which all
-   agents can use"). What the agents show him, newest first, drawn like a timeline. A post is not
+/* The feed. What the agents show him, newest first, drawn like a timeline. A post is not
    a task: the x on it hides it, with Undo for a moment, and nothing else marks it. Each post is
    drawn by Post.jsx, the same card the agent's chat shows.
 
@@ -12,6 +11,7 @@ import { showsIn } from '../../shell/views'
 import Post from './Post'
 import MailDrafts from '../mail/MailDrafts'
 import WaPosts from './WaPosts'
+import AgentFilter, { agentOptions, useAgentFilter } from '../../primitives/AgentFilter'
 import './feed.css'
 import useScrollMemory from '../../shell/scrollMemory'
 
@@ -22,6 +22,7 @@ export default function Feed({ onScreen, view }) {
   const fleet = useFleet()
   const [toast, setToast] = useState(null)
   const end = useRef(null)
+  const [picked, setPicked, keep] = useAgentFilter('feed')
 
   useEffect(function () { markSeen() }, [posts.list.length])
 
@@ -47,24 +48,32 @@ export default function Feed({ onScreen, view }) {
   const byId = new Map((fleet.agents || []).map(function (a) { return [a.id, a] }))
   // The view scopes the feed the way it scopes the fleet. In Work, Demo or Personal, a post from
   // an agent the fleet does not list (hidden, or gone) is left out: Demo must never show it.
-  const shown = posts.list.filter(function (p) {
+  const inView = posts.list.filter(function (p) {
     if (p.state === 'hidden') { return false }
     const a = byId.get(p.agent)
     return !view || view === 'all' || (!!a && showsIn(a, view))
   })
+  const options = agentOptions(inView.map(function (p) { return p.agent }), byId)
+  const shown = inView.filter(function (p) { return keep(p.agent) })
 
   return (
     <section className="fd">
-      <h1 className="fd-head">Feed</h1>
+      <div className="fd-top">
+        <h1 className="fd-head">Feed</h1>
+        <AgentFilter options={options} picked={picked} onChange={setPicked} />
+      </div>
       <MailDrafts keep={function (d) {
         const a = byId.get(d.agent)
-        return !view || view === 'all' || (!!a && showsIn(a, view))
+        return keep(d.agent) && (!view || view === 'all' || (!!a && showsIn(a, view)))
       }} />
       <WaPosts keep={function (d) {
         const a = byId.get(d.agent)
-        return !view || view === 'all' || (!!a && showsIn(a, view))
+        return keep(d.agent) && (!view || view === 'all' || (!!a && showsIn(a, view)))
       }} />
-      {posts.loaded && !shown.length ? (
+      {posts.loaded && !shown.length && inView.length ? (
+        <p className="fd-empty">Nothing from the agents you picked.</p>
+      ) : null}
+      {posts.loaded && !inView.length ? (
         <p className="fd-empty">Nothing yet. When an agent finds something worth your eye, it posts it here.</p>
       ) : null}
       {posts.error && !shown.length ? <p className="fd-empty">The feed did not load: {posts.error}</p> : null}

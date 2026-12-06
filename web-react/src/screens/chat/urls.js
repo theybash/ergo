@@ -15,3 +15,5 @@ export const inboxUrl = (id, name) =>
 
 /* One of the agent's own screens, wrapped by the daemon in a page with a strict policy. */
 export const pageUrl = (id, slug) => `${BASE}/view/${id}/${slug}/`
+/* A genui element's frame: the agent's own element first, then the shared one (config.genui_file). */
+export const genuiUrl = (id, name) => `${BASE}/genui/${id}/${name}/`

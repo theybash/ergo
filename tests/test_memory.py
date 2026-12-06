@@ -14,7 +14,7 @@ from tests.harness import NINE_AM, Case
 
 DAY = 86400.0
 KEY = "ts-not-a-real-key-123456"
-OPENAI = "sk-not-a-real-openai-key-98765"
+OPENAI = "test-voice-authorization"
 
 # The fake embedding model. One dimension per topic word, plus a small constant so no vector is
 # zero. Turns that share topic words are close; turns that share none are not.
@@ -641,19 +641,13 @@ class Scrubbing(MemoryCase):
         self.assertNotIn(KEY, str(caught.exception))
 
     def test_the_key_is_stripped_when_it_is_read(self):
-        import importlib
         import os
-        before = os.environ.get("TYPESAFE_API_KEY")
-        os.environ["TYPESAFE_API_KEY"] = KEY + "\r\n"
-        try:
-            self.assertEqual(importlib.reload(config).TYPESAFE_KEY, KEY)
-        finally:
-            if before is None:
-                os.environ.pop("TYPESAFE_API_KEY", None)
-            else:
-                os.environ["TYPESAFE_API_KEY"] = before
-            importlib.reload(config)
-            config.use_var(self.dir / "var", views=self.dir / "views")
+        import runpy
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {"PLATFORM_VAR": str(config.VAR),
+                                     "TYPESAFE_API_KEY": KEY + "\r\n"}):
+            self.assertEqual(runpy.run_path(config.__file__)["TYPESAFE_KEY"], KEY)
 
 
 # -- the route -------------------------------------------------------------------

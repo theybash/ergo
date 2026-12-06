@@ -8,7 +8,7 @@ import { onWhatsapp } from '../../data/fleetStore'
 import { Draft } from '../config/WhatsApp'
 import '../config/config.css'
 
-export default function Drafts() {
+export default function Drafts({ keep }) {
   const [drafts, setDrafts] = useState([])
   const [sending, setSending] = useState(false)
 
@@ -24,7 +24,8 @@ export default function Drafts() {
     return onWhatsapp(function (d) { if (d.what === 'drafts' || d.status) { load() } })
   }, [])
 
-  if (!drafts.length) { return null }
+  const shown = keep ? drafts.filter(function (d) { return keep(d.agent) }) : drafts
+  if (!shown.length) { return null }
   return (
     <section className="section" aria-labelledby="wa-drafts-h">
       <div className="section-head">
@@ -32,7 +33,7 @@ export default function Drafts() {
       </div>
       {!sending ? <p className="note">Sending is off. Turn on "Allow sending from Ergo" in Config, WhatsApp, to send these.</p> : null}
       <ul className="cf-wa-drafts">
-        {drafts.map(function (d) {
+        {shown.map(function (d) {
           return <Draft key={d.id} d={d} sending={sending} onDone={load} />
         })}
       </ul>

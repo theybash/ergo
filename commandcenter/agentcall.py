@@ -23,9 +23,10 @@ read, the same shape as the inbox. The events:
     rang      {id, agent, item, reason, opening, at}   a ring went out
     dialed    {id, agent, at}                          the owner called the agent from its chat
     answered  {id, session}                            they picked up
+    resumed   {id, session}                            he opened another session in this call
     turn      {id, who, text}                          one finished line, "you" or "voice"
     session   {id, session, seconds}                   one session's seconds, as charged
-    missed    {id, how}                                unanswered, declined, or "call me back"
+    missed    {id, how}                                unanswered, declined, busy, or "call me back"
     ended     {id, why}                                the call is over
     told      {id}                                     the agent was sent the transcript
 
@@ -100,9 +101,9 @@ GOES_ON = ("pause", "wait")
 
 PREVIEW_TEXT = "Hi the owner. This is how I sound when I call you."
 
-_state = None           # {"dir": str, "calls": {id: record}}
-_sessions = {}          # OpenAI session id -> call id, for every agent session opened here
+_state = None           # summaries for all calls, full records for active calls
 _threads = []
+_reporting = set()
 
 
 # -- the files -------------------------------------------------------------------
@@ -125,36 +126,48 @@ def _blank(ev):
         return {"id": ev["id"], "agent": ev.get("agent") or "", "item": "", "reason": "",
                 "opening": "", "at": at, "outcome": "outgoing", "how": None, "clip": False,
                 "answered_at": at, "ended_at": None, "sessions": {}, "turns": [],
+                "current_session": ev.get("session"),
                 "asks": [], "told": False, "last": at}
     return {"id": ev["id"], "agent": ev.get("agent") or "", "item": ev.get("item") or "",
             "reason": ev.get("reason") or "", "opening": ev.get("opening") or "",
             "at": ev.get("at") or 0.0, "outcome": "ringing", "how": None, "clip": False,
             "answered_at": None, "ended_at": None, "sessions": {}, "turns": [],
+            "current_session": None,
             "asks": [], "told": False, "last": ev.get("at") or 0.0}
 
 
-def _apply(calls, ev):
+def _apply(calls, ev, details=True):
     """One event onto the calls. An event for a call that is not there changes nothing."""
     kind = ev.get("event")
     if kind in ("rang", "dialed"):
         if ev.get("id") and ev["id"] not in calls:
-            calls[ev["id"]] = _blank(ev)
+            call = _blank(ev)
+            if not details:
+                for key in ("reason", "opening", "sessions", "turns", "asks"):
+                    del call[key]
+            calls[ev["id"]] = call
         return
     call = calls.get(ev.get("id"))
     if not call:
         return
     at = ev.get("at") or call["last"]
-    call["last"] = max(call["last"], at)
+    if kind != "session" or call.get("current_session") in (None, ev.get("session")):
+        call["last"] = max(call["last"], at)
     if kind == "answered":
         if call["outcome"] in ("ringing", "missed"):
             call["outcome"] = "answered"
             call["how"] = None
             call["answered_at"] = at
+            call["current_session"] = ev.get("session")
+    elif kind == "resumed":
+        call["current_session"] = ev.get("session")
     elif kind == "turn":
-        call["turns"].append({"who": ev.get("who"), "text": ev.get("text") or "", "at": at})
+        if details:
+            call["turns"].append({"who": ev.get("who"), "text": ev.get("text") or "", "at": at})
     elif kind == "session":
-        key = str(ev.get("session") or "")
-        call["sessions"][key] = max(call["sessions"].get(key, 0.0), float(ev.get("seconds") or 0))
+        if details:
+            key = str(ev.get("session") or "")
+            call["sessions"][key] = max(call["sessions"].get(key, 0.0), float(ev.get("seconds") or 0))
     elif kind == "missed":
         if call["outcome"] == "ringing":
             call["outcome"] = "missed"
@@ -162,31 +175,49 @@ def _apply(calls, ev):
     elif kind == "ended":
         if not call["ended_at"]:
             call["ended_at"] = at
+            call["report_pending"] = bool(ev.get("report_pending"))
     elif kind == "ask":
-        call["asks"].append(ev.get("text") or "")
+        if details:
+            call["asks"].append(ev.get("text") or "")
     elif kind == "told":
         call["told"] = True
+        call["report_pending"] = False
+
+
+def _read_calls(path, calls, ids=None, details=True, sessions=None):
+    try:
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict) and (ids is None or ev.get("id") in ids):
+                    _apply(calls, ev, details=details)
+                    if sessions is not None:
+                        _remember_session(sessions, ev)
+    except FileNotFoundError:
+        pass
+
+
+def _remember_session(sessions, ev):
+    sid = ev.get("session")
+    if sid and ev.get("id") and ev.get("event") in ("dialed", "answered", "resumed", "session"):
+        sessions[sid] = ev["id"]
 
 
 def _held():
-    """Every call, folded once per calls folder. A test that moves VAR gets a fresh one."""
+    """Fold summaries for the sweep. Only calls in progress keep their transcript in RAM."""
     global _state
-    where = str(_dir())
-    if _state is None or _state["dir"] != where:
-        calls = {}
-        for path in sorted(_dir().glob("*.jsonl")):
+    folder = _dir()
+    if _state is None or _state["dir"] != folder:
+        calls, sessions = {}, {}
+        for path in sorted(folder.glob("*.jsonl")):
             try:
-                with open(path, encoding="utf-8") as fh:
-                    for line in fh:
-                        try:
-                            ev = json.loads(line)
-                        except ValueError:
-                            continue
-                        if isinstance(ev, dict):
-                            _apply(calls, ev)
+                _read_calls(path, calls, details=False, sessions=sessions)
             except OSError:
                 continue
-        _state = {"dir": where, "calls": calls}
+        _state = {"dir": folder, "calls": calls, "active": {}, "sessions": sessions}
     return _state
 
 
@@ -195,18 +226,34 @@ def _write(agent, ev):
     ev.setdefault("at", clock.now())
     with _lock:
         st = _held()
-        with open(_file(agent), "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(ev) + "\n")
-        _apply(st["calls"], ev)
+        logs.append_row(_file(agent), json.dumps(ev), durable=True)
+        _apply(st["calls"], ev, details=False)
+        _remember_session(st["sessions"], ev)
+        active = st["active"]
+        call = st["calls"].get(ev.get("id"))
+        if call and call["outcome"] in LIVE and not call["ended_at"]:
+            _apply(active, ev)
+        elif call:
+            active.pop(call["id"], None)
     return ev
 
 
 def get(call_id):
     with _lock:
-        call = _held()["calls"].get(call_id or "")
+        st = _held()
+        summary = st["calls"].get(call_id or "")
+        if not summary:
+            return None
+        active = st["active"]
+        call = active.get(call_id)
+        if call is None:
+            found = {}
+            _read_calls(_file(summary["agent"]), found, {call_id})
+            call = found.get(call_id)
+            if call and call["outcome"] in LIVE and not call["ended_at"]:
+                active[call_id] = call
         return dict(call, turns=list(call["turns"]), asks=list(call["asks"]),
-                    sessions=dict(call["sessions"])) \
-            if call else None
+                    sessions=dict(call["sessions"])) if call else None
 
 
 def _seconds(call):
@@ -352,10 +399,12 @@ def save_greeting(agent, body):
 
 def wait(timeout=10.0):
     """Wait for the recordings in flight. For tests, and for nothing else."""
-    for thread in list(_threads):
+    with _lock:
+        running = list(_threads)
+    for thread in running:
         thread.join(timeout)
-        if not thread.is_alive():
-            _threads.remove(thread)
+    with _lock:
+        _threads[:] = [thread for thread in _threads if thread.is_alive()]
 
 
 # -- speech ------------------------------------------------------------------------
@@ -451,7 +500,7 @@ def missed_item(item_id, how):
 def sweep():
     """A ring past its time is a missed call. An answered call nobody closed is closed."""
     now = clock.now()
-    lost = []
+    lost, pending = [], []
     with _lock:
         for call in list(_held()["calls"].values()):
             if call["outcome"] == "ringing" and now - call["at"] >= inbox.RING_SECONDS:
@@ -460,8 +509,12 @@ def sweep():
             elif (call["outcome"] in LIVE and not call["ended_at"]
                   and now - call["last"] >= _lost_after()):
                 lost.append(call["id"])
+            elif call.get("report_pending"):
+                pending.append(call["id"])
     for call_id in lost:
         finish(call_id, "lost")
+    for call_id in pending:
+        _queue_report(call_id)
 
 
 # -- which call an offer is -------------------------------------------------------
@@ -499,12 +552,21 @@ def pick(caller=None, fresh=True):
         if not rec:
             log.info("voice call for %s: no such agent, the front desk takes it", agent[:40])
             return None
+        # He calls the agent whose ring is up: that is answering the ring (6 November 2026, he
+        # tapped call in Nova's chat while Nova rang, got a blank fresh call, and the ring went
+        # down as missed).
+        ring = get((inbox.ringing() or {}).get("call"))
+        if ring and ring["agent"] == rec["id"] and ring["outcome"] == "ringing":
+            return ring
         return {"id": None, "agent": rec["id"], "item": "", "reason": "", "opening": "",
                 "at": clock.now(), "outcome": "dialing", "how": None, "clip": False,
                 "answered_at": None, "ended_at": None, "sessions": {}, "turns": [],
                 "told": False, "last": clock.now()}
     if caller:
         call = _find(caller)
+        if call and (call["outcome"] == "missed"
+                     or (call["outcome"] == "ringing" and clock.now() - call["at"] >= inbox.RING_SECONDS)):
+            raise ValueError("That ring has ended. Open a new call if you want to talk.")
         if (call and call["outcome"] in ("ringing",) + LIVE and not call["ended_at"]
                 and registry.get(call["agent"])):
             return call
@@ -589,7 +651,9 @@ VOICE_PROMPT = Path(__file__).resolve().parent / "agent_voice.md"
 VOICE_DEFAULT = (
     "Speak as yourself, warm and brief, at an unhurried pace. This is a phone call: short "
     "sentences, one thing at a time, then let them answer. No lists, and nothing they would have to "
-    "see to follow. If they sound unsure or annoyed, slow down and ask one short question.\n\n"
+    "see to follow. Never comment on his mood, his voice or how he looks, and never guess what he "
+    "feels. Act only on clear words from him: background noise and other people's voices are not "
+    "him (Ada said \"you look upset\" while he said nothing).\n\n"
     "Only the backend does things. Anything you are not sure of, and every action, goes to the "
     "backend first; then you speak. Never guess a result while you wait, and report a result "
     "only when the backend gives it.\n"
@@ -730,9 +794,20 @@ def briefing(rec, call, call_turns=None):
         f"up to {ASK_SECONDS} seconds for its reply. Use it for anything you do not know. Keep "
         "the question short and say what the owner asked.",
         "end_call hangs up when they say goodbye or ask you to, so they stay hands free.",
+        "qa_answer writes his answer under a question of an open Q&A card (listed below, if "
+        "any), the moment he gives one, in his own words, so the agent acts on it at once. Only "
+        "what he plainly said as an answer to that question; never your guess. No readback is "
+        "needed. Do not read the questions to him unless he asks for them.",
         "Never invent facts about the work. If neither the turns above nor ask_agent says it, "
         "say you will find out and follow up in the chat.",
         "", _now_line()]
+    from . import qa
+    waiting = qa.open_for(rec["id"])
+    if waiting:
+        parts += ["", "## Open Q&A cards, waiting on his answers", ""]
+        for card in waiting:
+            parts.append(f"{card['title']} (qa_id {card['id']})")
+            parts += [f"  {q['n']}. {q['text']}" for q in card["questions"]]
     return "\n".join(parts)
 
 
@@ -765,6 +840,14 @@ TOOLS = [
          "question": {"type": "string", "description": "The question, short, with what the owner "
                                                        "asked."}},
          "required": ["question"], "additionalProperties": False}},
+    {"name": "qa_answer",
+     "description": "Write the owner's answer, in his own words, under one question of an open Q&A "
+                    "card, the moment he gives it on the call. The agent acts on it at once.",
+     "parameters": {"type": "object", "properties": {
+         "qa_id": {"type": "string"},
+         "question": {"type": "integer", "description": "the question's number on the card"},
+         "text": {"type": "string", "description": "his answer, in his words"}},
+         "required": ["qa_id", "question", "text"], "additionalProperties": False}},
     {"name": "end_call",
      "description": "Hang up the call. Use it when the owner says goodbye, asks you to hang up, or "
                     "plainly has nothing more, so they never have to reach for the phone. After it "
@@ -830,10 +913,14 @@ def open_call(sdp, call, resume=None, timing=None):
             call = dict(call, id=uuid.uuid4().hex[:12])
             _write(call["agent"], {"event": "dialed", "id": call["id"], "agent": call["agent"],
                                    "session": session_id})
-        _sessions[session_id] = call["id"]
-        first = get(call["id"])["outcome"] == "ringing"
-        if first:
-            _write(call["agent"], {"event": "answered", "id": call["id"], "session": session_id})
+            first = False
+        else:
+            current = get(call["id"])
+            if not current or current["ended_at"] or current["outcome"] == "missed":
+                raise ValueError("That call ended while it was connecting.")
+            first = current["outcome"] == "ringing"
+            _write(call["agent"], {"event": "answered" if first else "resumed",
+                                   "id": call["id"], "session": session_id})
     if first:
         # The ring stops, and the item counts as told: the agent says it itself.
         inbox.answered(call["item"], call["id"])
@@ -866,7 +953,7 @@ def session_call(session_id):
     """The call an OpenAI session belongs to, or nothing for one of the front desk's."""
     key = (session_id or "").strip() if isinstance(session_id, str) else ""
     with _lock:
-        call_id = _sessions.get(key)
+        call_id = _held()["sessions"].get(key)
     return get(call_id) if call_id else None
 
 
@@ -888,18 +975,19 @@ def turn(caller, who, text):
 
 def session_ended(session_id, seconds, why=None):
     """One of the call's sessions ended. A pause keeps the call open; anything else ends it."""
-    call = session_call(session_id)
-    if not call:
-        return None
-    try:
-        seconds = max(0.0, float(seconds or 0.0))
-    except (TypeError, ValueError):
-        seconds = 0.0
-    _write(call["agent"], {"event": "session", "id": call["id"], "session": session_id,
-                           "seconds": round(seconds, 1)})
-    if why in GOES_ON:
-        return get(call["id"])
-    return finish(call["id"], why or "hangup")
+    from . import voice
+
+    with _lock:
+        call = session_call(session_id)
+        if not call:
+            return None
+        seconds = round(voice._duration(seconds), 1)
+        if seconds > call["sessions"].get(session_id, -1):
+            _write(call["agent"], {"event": "session", "id": call["id"], "session": session_id,
+                                   "seconds": seconds})
+        if why in GOES_ON or call.get("current_session") not in (None, session_id):
+            return get(call["id"])
+        return finish(call["id"], why or "hangup")
 
 
 def _length(seconds):
@@ -927,26 +1015,47 @@ def finish(call_id, why="hangup"):
         call = get(call_id)
         if not call or call["ended_at"] or call["outcome"] not in LIVE:
             return call
-        _write(call["agent"], {"event": "ended", "id": call_id, "why": str(why)[:12]})
+        # A pocket dial with only the greeting has no transcript to deliver.
+        heard = any(t.get("who") == "you" and (t.get("text") or "").strip() for t in call["turns"])
+        pending = bool(heard or call["asks"])
+        _write(call["agent"], {"event": "ended", "id": call_id, "why": str(why)[:12],
+                               "report_pending": pending})
         call = get(call_id)
     log.info("call %s: ended by %s after %.0f seconds, %d turns", call_id, why, _seconds(call),
              len(call["turns"]))
-    thread = threading.Thread(target=_tell_report, args=(call_id,), name="call-report",
-                              daemon=True)
-    _threads.append(thread)
-    thread.start()
+    if pending:
+        _queue_report(call_id)
     return call
+
+
+def _queue_report(call_id):
+    with _lock:
+        if call_id in _reporting:
+            return
+        _threads[:] = [thread for thread in _threads if thread.is_alive()]
+        thread = threading.Thread(target=_deliver_report, args=(call_id,),
+                                  name="call-report", daemon=True)
+        _reporting.add(call_id)
+        try:
+            thread.start()
+        except RuntimeError:
+            _reporting.discard(call_id)
+            log.exception("call %s: could not start transcript delivery", call_id)
+        else:
+            _threads.append(thread)
+
+
+def _deliver_report(call_id):
+    try:
+        _tell_report(call_id)
+    finally:
+        with _lock:
+            _reporting.discard(call_id)
 
 
 def _tell_report(call_id):
     call = get(call_id)
-    if not call or call["told"]:
-        return
-    # A call where the owner said nothing is a pocket dial or a dropped line. A transcript of only
-    # the agent's greeting tells the agent nothing and puts noise in their chat, so none is sent.
-    said = any(t.get("who") == "you" and (t.get("text") or "").strip() for t in call["turns"])
-    if not said and not call["asks"]:
-        log.info("call %s: The owner said nothing, no transcript", call_id)
+    if not call or not call.get("report_pending"):
         return
     try:
         outcome = broker.send(call["agent"], report(call), wake=True)
@@ -962,7 +1071,7 @@ def _tell_report(call_id):
 
 def tell(agent, text, call_id, now=False):
     """What they asked for on the call, kept on the call and sent once, with the transcript, when
-    the call ends (The owner, 20 October 2026: a message for every sentence broke into the agent's
+    the call ends (a message for every sentence broke into the agent's
     work while it was still in a turn). Sent at once when they asked for it now, or when the call
     is already over."""
     call = get(call_id)
@@ -980,7 +1089,7 @@ def tell(agent, text, call_id, now=False):
 
 def tell_and_hear(agent, text, call_id):
     """What they asked for now, sent at once, and the agent's answer waited for, the way ask_agent
-    waits (The owner, 22 October 2026: "it sends message to Acme but it does not read it back.
+    waits ("it sends message to Acme but it does not read it back.
     It keeps sending message"). The answer used to go only to the agent's chat, so the voice had
     nothing to say and said "one sec". Nothing comes back for an agent that is not free to take
     it at once."""
@@ -1004,9 +1113,29 @@ def tool(session_id, name, args=None):
     call = session_call(session_id)
     if not call:
         return "This is not an agent's call."
+    if call["ended_at"] or call.get("current_session") not in (None, session_id):
+        return {"ok": False, "said": "This voice session has ended."}
     agent = call["agent"]
     name = (name or "").strip()
+    # Every tool a call uses, on the laptop: the phone kept these only in its own log, so a call
+    # that would not hang up could not be traced (14 Nov 2026).
+    log.info("call %s: %s used %s", call["id"], agent, name)
+    from . import voiceroute
+    if name == "route":
+        # Jev judged his line to need the agent, so his exact words go to it now. The browser
+        # calls this, never the voice: it is not in TOOLS.
+        return voiceroute.start(call, args.get("text"), busy=_busy(agent))
+    if name == "route_wait":
+        return voiceroute.wait(call, args.get("id"), args.get("step"))
+    if (name in ("propose", "ask_agent") and voiceroute.open_for(call["id"], voiceroute.FRESH)) \
+            or (name == "ask_agent" and voiceroute.open_for(call["id"])):
+        # His words went to the agent a moment ago, or it is still answering them. The voice
+        # asking or proposing the same words again would send them twice.
+        return {"ok": False, "said": "His words already went to the agent word for word, and "
+                                     "its answer comes to you by itself. Do not send them "
+                                     "again. Say nothing more now."}
     if name == "propose":
+        voiceroute.proposed(call["id"])
         # Ask or Auto is the console's: it shows the card and waits, or confirms at once.
         from . import voice
         try:
@@ -1025,6 +1154,13 @@ def tool(session_id, name, args=None):
         if name == "confirm" and args.get("later"):
             voice.keep_for_later(held["id"])
         return voice.confirm(held["id"]) if name == "confirm" else voice.cancel(held["id"])
+    if name == "qa_answer":
+        from . import qa
+        try:
+            qa.fill(agent, args.get("qa_id"), args.get("question"), args.get("text"))
+        except (KeyError, ValueError, PermissionError) as exc:
+            return {"ok": False, "said": str(exc)}
+        return {"ok": True, "said": "Written on the card. Carry on."}
     if name == "end_call":
         return {"ok": True, "hangup": True,
                 "said": "Say one short goodbye now and nothing else. The call ends after it."}
@@ -1037,10 +1173,14 @@ def tool(session_id, name, args=None):
                                          "answer now. Tell them so in one short sentence, and "
                                          "that their question goes to it with the call."}
         started = time.monotonic()
-        reply = cords.ask(agent, f"[the owner is on a voice call with you now and asks] {question}"
-                                 "\n\nAnswer in two or three plain sentences they can hear. If the question reads oddly, "
-                                 "call_transcript has what was said on the call.",
-                          timeout=ASK_SECONDS)
+        voiceroute.asking(call["id"], 1)
+        try:
+            reply = cords.ask(agent, f"[the owner is on a voice call with you now and asks] {question}"
+                                     "\n\nAnswer in two or three plain sentences he can hear. If the question reads oddly, "
+                                     "call_transcript has what was said on the call.",
+                              timeout=ASK_SECONDS)
+        finally:
+            voiceroute.asking(call["id"], -1)
         log.info("call %s: ask_agent -> %s, %s after %d s", call["id"], agent,
                  "answered" if reply else "no answer", int(time.monotonic() - started))
         if not reply:
@@ -1058,7 +1198,11 @@ def listing(agent):
     with _lock:
         mine = sorted([c for c in _held()["calls"].values() if c["agent"] == agent],
                       key=lambda c: c["at"])[-LIST_MAX:]
-        mine = [get(c["id"]) for c in mine]
+        if not mine:
+            return []
+        found = {}
+        _read_calls(_file(agent), found, {c["id"] for c in mine})
+        mine = [found[c["id"]] for c in mine if c["id"] in found]
     out = []
     for call in mine:
         out.append({"id": call["id"], "at": call["at"], "reason": call["reason"],
@@ -1072,6 +1216,18 @@ def listing(agent):
 
 
 # -- an agent asking to call ---------------------------------------------------------
+
+def recent(agent, seconds):
+    """A call between the owner and this agent, live now or ended within `seconds`."""
+    cutoff = clock.now() - seconds
+    with _lock:
+        for c in _held()["calls"].values():
+            if c["agent"] != agent or c["outcome"] == "missed" or not c.get("answered_at"):
+                continue
+            if not c.get("ended_at") or c["ended_at"] >= cutoff:
+                return True
+    return False
+
 
 def calls_this_hour(agent):
     cutoff = clock.now() - 3600
@@ -1110,10 +1266,11 @@ def call_owner(agent, reason):
 
 
 def reset():
-    """Forget the folded calls and the open sessions. For tests."""
+    """Forget the folded calls. For tests."""
     global _state
     with _lock:
         _state = None
-        _sessions.clear()
     wait(5.0)
-    _threads.clear()
+    with _lock:
+        _threads.clear()
+        _reporting.clear()

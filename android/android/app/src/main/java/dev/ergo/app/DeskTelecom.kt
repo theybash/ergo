@@ -10,11 +10,11 @@ import androidx.core.telecom.CallAttributesCompat
 import androidx.core.telecom.CallControlScope
 import androidx.core.telecom.CallEndpointCompat
 import androidx.core.telecom.CallsManager
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /* the front desk as a real Android call, the way WhatsApp and Telegram do it: Ergo registers with the
    phone system as a self-managed calling app (Core-Telecom), and every the front desk call, ringing in for
@@ -28,19 +28,26 @@ import kotlinx.coroutines.launch
 object DeskTelecom {
 
     private const val TAG = "CCTelecom"
-    private val io = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val calls = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val main = Handler(Looper.getMainLooper())
     private var manager: CallsManager? = null
-    private var control: CallControlScope? = null
-    /* Where the call can be heard, and where it is, as Telecom reports them. While a call is
-       registered here, Telecom owns the audio route: the Speaker button asks it, because a route
-       set straight on the AudioManager is put back by Telecom at once. */
+    // The session exists while Android is still adding the call.
+    private class Session(val incoming: Boolean) {
+        var control: CallControlScope? = null
+        var answered = false
+        var endCause: Int? = null
+    }
+    private var active: Session? = null
+
+    /* Telecom owns the audio route while the call is registered. */
     @Volatile private var endpoints: List<CallEndpointCompat> = emptyList()
     @Volatile var endpoint: CallEndpointCompat? = null
         private set
-    private var ended: CompletableDeferred<Unit>? = null
-    private var ringing = false
-    private var answered = false
+
+    private val missed = Runnable {
+        val session = active
+        if (session != null && session.incoming && !session.answered) end(DisconnectCause.MISSED)
+    }
 
     /* A switch on the Config page. Telegram keeps the phone system off on phones that are not
        Google's, because some implement it badly; Signal decides per model. Here the owner decides. */
@@ -64,79 +71,88 @@ object DeskTelecom {
         }
     }
 
-    // The caller the phone shows in its own call screen and call log: the agent that rang, not
-    // "The front desk" (The owner, 25 October 2026: "it's not the front desk that's calling. It's the agent").
-    private var caller = "Ergo"
-
-    private fun attrs(direction: Int) = CallAttributesCompat(
-        displayName = caller,
-        address = Uri.parse("ergo:" + caller.lowercase().replace(' ', '-')),
-        direction = direction,
-        callType = CallAttributesCompat.CALL_TYPE_AUDIO_CALL,
-    )
-
-    private fun begin(ctx: Context, direction: Int, then: suspend CallControlScope.() -> Unit) {
+    private fun begin(ctx: Context, caller: String, incoming: Boolean) {
+        if (active != null) return
         val m = ready(ctx) ?: return
-        if (control != null) return
-        val done = CompletableDeferred<Unit>()
-        ended = done
-        io.launch {
+        val session = Session(incoming)
+        active = session
+        val attrs = CallAttributesCompat(
+            displayName = caller,
+            address = Uri.parse("ergo:" + caller.lowercase().replace(' ', '-')),
+            direction = if (incoming) CallAttributesCompat.DIRECTION_INCOMING else CallAttributesCompat.DIRECTION_OUTGOING,
+            callType = CallAttributesCompat.CALL_TYPE_AUDIO_CALL,
+        )
+        calls.launch {
             try {
-                m.addCall(attrs(direction),
-                    onAnswer = { _ -> main.post { answerFromSystem(ctx) } },
-                    onDisconnect = { _ -> main.post { hungUpBySystem(ctx); forget() } },
-                    onSetActive = { main.post { resume() } },
-                    onSetInactive = { main.post { hold() } },
+                m.addCall(attrs,
+                    onAnswer = { _ -> withContext(Dispatchers.Main.immediate) {
+                        if (active === session && session.endCause == null) answerFromSystem(ctx, session)
+                    } },
+                    onDisconnect = { _ -> withContext(Dispatchers.Main.immediate) {
+                        if (active === session && session.endCause == null) hungUpBySystem(ctx)
+                    } },
+                    onSetActive = { main.post { if (active === session) resume() } },
+                    onSetInactive = { main.post { if (active === session) hold() } },
                 ) {
-                    // The scope is the call's own; it lives until the call is disconnected.
-                    control = this
-                    launch { availableEndpoints.collect { endpoints = it } }
-                    launch { currentCallEndpoint.collect { endpoint = it } }
-                    launch { then() }
+                    val control = this
+                    launch(Dispatchers.Main.immediate) {
+                        session.control = control
+                        val cause = session.endCause
+                        if (cause != null) {
+                            disconnect(session, control, cause)
+                            return@launch
+                        }
+                        launch { availableEndpoints.collect { if (active === session) endpoints = it } }
+                        launch { currentCallEndpoint.collect { if (active === session) endpoint = it } }
+                        try {
+                            if (!incoming) setActive()
+                            else if (session.answered) answer(CallAttributesCompat.CALL_TYPE_AUDIO_CALL)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "could not activate the call", e)
+                        }
+                    }
                 }
-            } catch (e: Throwable) {
+            } catch (e: Exception) {
                 Log.i(TAG, "the call did not register: $e")
-                forget()
+            } finally {
+                forget(session)
             }
         }
     }
 
-    /* An urgent ring: the system rings with Ergo's call screen and notification on top. */
+    /* An urgent ring. Another ring can arrive while Android still has the first on screen. */
     fun incoming(ctx: Context, name: String) {
-        caller = name.ifBlank { "Ergo" }
-        ringing = true
-        answered = false
-        begin(ctx, CallAttributesCompat.DIRECTION_INCOMING) {}
-        // Unanswered after 45 seconds, it is a missed call.
-        main.postDelayed({ if (ringing && !answered) { DeskCall.stop(ctx); end(DisconnectCause.MISSED) } }, 45_000)
+        begin(ctx, name.ifBlank { "Ergo" }, incoming = true)
+        val session = active ?: return
+        if (!session.incoming || session.answered || session.endCause != null) return
+        main.removeCallbacks(missed)
+        main.postDelayed(missed, 45_000)
     }
 
-    /* The page started a the front desk call: the answer to a ring, or a call from the orb. */
+    /* The answer to a ring, or a call started from the console. */
     fun started(ctx: Context) {
         DeskCall.stop(ctx)
-        val c = control
-        if (c != null && ringing) {
-            answered = true
-            ringing = false
-            io.launch { try { c.answer(CallAttributesCompat.CALL_TYPE_AUDIO_CALL) } catch (_: Throwable) {} }
-            return
-        }
-        if (c != null) return
-        caller = "Ergo"
-        begin(ctx, CallAttributesCompat.DIRECTION_OUTGOING) {
-            try { setActive() } catch (_: Throwable) {}
+        val session = active
+        if (session == null) {
+            begin(ctx, "Ergo", incoming = false)
+        } else if (session.incoming && !session.answered && session.endCause == null) {
+            session.answered = true
+            main.removeCallbacks(missed)
+            session.control?.let { c -> calls.launch {
+                try { c.answer(CallAttributesCompat.CALL_TYPE_AUDIO_CALL) } catch (_: Exception) {}
+            } }
         }
     }
 
     /* The loudspeaker, or back to the earpiece (or a headset when one is on). False when no call
        is registered with Telecom, and then the caller sets the route itself. */
     fun route(speaker: Boolean): Boolean {
-        val c = control ?: return false
+        val c = active?.control ?: return false
         val order = if (speaker) listOf(CallEndpointCompat.TYPE_SPEAKER)
             else listOf(CallEndpointCompat.TYPE_BLUETOOTH, CallEndpointCompat.TYPE_WIRED_HEADSET, CallEndpointCompat.TYPE_EARPIECE)
         val ep = order.firstNotNullOfOrNull { t -> endpoints.firstOrNull { it.type == t } } ?: return false
         if (endpoint?.type == ep.type) return true
-        io.launch {
+        calls.launch {
             try { Log.i(TAG, "route to ${ep.name}: " + c.requestEndpointChange(ep)) } catch (e: Throwable) { Log.i(TAG, "route refused: $e") }
         }
         return true
@@ -151,37 +167,43 @@ object DeskTelecom {
     fun declined() = end(DisconnectCause.REJECTED)
 
     private fun end(cause: Int) {
-        val c = control ?: return
-        ringing = false
-        io.launch {
-            try { c.disconnect(DisconnectCause(cause)) } catch (_: Throwable) {}
-            ended?.complete(Unit)
-            forget()
-        }
+        val session = active ?: return
+        if (session.endCause != null) return
+        main.removeCallbacks(missed)
+        session.endCause = cause
+        session.control?.let { c -> calls.launch { disconnect(session, c, cause) } }
     }
 
-    private fun forget() {
-        control = null
-        ringing = false
-        answered = false
+    private suspend fun disconnect(session: Session, c: CallControlScope, cause: Int) {
+        try { c.disconnect(DisconnectCause(cause)) } catch (_: Exception) {}
+        finally { forget(session) }
+    }
+
+    private fun forget(session: Session) {
+        if (active !== session) return
+        main.removeCallbacks(missed)
+        active = null
+        endpoints = emptyList()
+        endpoint = null
     }
 
     // -- what the system decides ------------------------------------------------------
 
-    private fun answerFromSystem(ctx: Context) {
+    private fun answerFromSystem(ctx: Context, session: Session) {
         // Answered from a headset or watch: open the front desk as the call screen's Answer does.
-        if (answered) return
-        answered = true
-        ringing = false
+        if (session.answered) return
+        session.answered = true
+        main.removeCallbacks(missed)
         DeskCall.stop(ctx)
-        ctx.startActivity(android.content.Intent(ctx, MainActivity::class.java)
-            .putExtra(MainActivity.EXTRA_GO, "voice")
+        // The NativeCall spike takes it when its switch is on.
+        if (NativeCall.answerLastRing(ctx)) return
+        ctx.startActivity(android.content.Intent(ctx, ConsoleActivity::class.java)
+            .putExtra(ConsoleActivity.EXTRA_GO, "voice")
             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP))
     }
 
     private fun hungUpBySystem(ctx: Context) {
         DeskCall.stop(ctx)
-        ended?.complete(Unit)
         if (CommandService.callLive) CommandService.hangUp(ctx)
     }
 

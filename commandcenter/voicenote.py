@@ -8,6 +8,7 @@ The key is the daemon's OpenAI key (OPENAI_API_KEY). OpenAI keeps nothing for th
 beyond its own retention; the file itself is never written to disk here.
 
     POST /api/voice/note       {agent, mime, audio: base64, send?}  ->  {ok, text, said?}
+    POST /api/voice/note       {agent, parts: [base64], caption?, note_id} -> {ok, said, note_id}
     POST /api/voice/note/send  {agent, text}                        ->  {ok, said}
 
 `send: false` writes the note down and sends nothing, so the phone can show the words with Send,
@@ -17,26 +18,30 @@ that sends no `send` field still gets the one step it was built for.
 
 import base64
 import binascii
+import hashlib
 import json
+import os
 import re
 import logging
+import threading
 import urllib.error
 import urllib.request
 import uuid
 
-from . import broker, config, registry
+from . import broker, config, registry, storage
 
 log = logging.getLogger("cc.voicenote")
 
 TRANSCRIBE_URL = "https://api.openai.com/v1/audio/transcriptions"
-# The most audio one note may carry, decoded. Two minutes of m4a is well under this; the cap is
-# OpenAI's own file limit, so a larger file would fail there anyway.
+# Each part is an independently playable file. The phone cuts long notes at AAC frame boundaries.
 MAX_BYTES = 25 * 1024 * 1024
 MIN_BYTES = 1000
+MAX_NOTE_BYTES = 40 * 1024 * 1024
+_NOTE_LOCKS = [threading.Lock() for _ in range(32)]
 
-HINT = "The owner speaking English or Hindi, often mixed in one sentence."
-# Dictation in the chat is English only, his choice: the mixed hint put Hindi words into English.
-ENGLISH = "The owner speaking English with an Indian accent. Write it in English only."
+# Owners can supply the vocabulary used by their household.
+HINT = os.environ.get("PLATFORM_VOICE_HINT", "Speech in English or Hindi. Product name: Ergo.")
+ENGLISH = os.environ.get("PLATFORM_DICTATION_HINT", "Write speech in English. Product name: Ergo.")
 
 # Letters of the two languages he speaks. A transcript with none of them is the model inventing
 # words from silence, not a note.
@@ -117,51 +122,97 @@ def transcribe(body):
     return {"text": text}
 
 
+def _parts(body):
+    parts = body.get("parts")
+    if parts is None:
+        parts = [body.get("audio") or ""]
+    if not isinstance(parts, list) or not 1 <= len(parts) <= 12:
+        raise ValueError("The recording needs between one and twelve audio files.")
+    files = []
+    size = 0
+    for raw in parts:
+        if isinstance(raw, str) and raw.startswith("data:"):
+            raw = raw.split(",", 1)[-1]
+        try:
+            data = base64.b64decode(raw, validate=True)
+        except (binascii.Error, ValueError, TypeError):
+            raise ValueError("The recording did not arrive whole.")
+        size += len(data)
+        if not data or len(data) > MAX_BYTES or size > MAX_NOTE_BYTES:
+            raise ValueError("The recording exceeds the audio file limit or has an empty part.")
+        files.append(data)
+    if size < MIN_BYTES:
+        raise ValueError("That note was too short to hear.")
+    return files
+
+
+def _note_transcript(files, mime):
+    """Join the parts in order. A future speaker-label implementation belongs here."""
+    words = []
+    for data in files:
+        try:
+            got = post_audio(data, f"note.{EXTENSIONS.get(mime, 'm4a')}", mime, config.OPENAI_KEY)
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"OpenAI refused the note ({exc.code}).") from exc
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise RuntimeError("OpenAI could not be reached. Try again.") from exc
+        _logged(got)
+        text = " ".join(str((got or {}).get("text") or "").split())
+        if SPOKEN.search(text):
+            words.append(text)
+    if not words:
+        raise ValueError("Nothing heard in that note.")
+    return " ".join(words)
+
+
 def note(body):
-    """Transcribe one note and send it. Raises ValueError for his mistakes, PermissionError for a
-    missing key, and RuntimeError when OpenAI fails."""
+    """Transcribe a wheel or widget recording and deliver the complete note once."""
     body = body if isinstance(body, dict) else {}
-    if not config.OPENAI_KEY:
-        raise PermissionError("No OpenAI key is set, so voice notes are off.")
     rec = registry.get((body.get("agent") or config.HOME_AGENT).strip())
     if not rec:
         raise ValueError("There is no agent by that name.")
-    raw = body.get("audio") or ""
-    if isinstance(raw, str) and raw.startswith("data:"):
-        raw = raw.split(",", 1)[-1]
-    try:
-        data = base64.b64decode(raw, validate=True)
-    except (binascii.Error, ValueError, TypeError):
-        raise ValueError("The recording did not arrive whole.")
-    if len(data) < MIN_BYTES:
-        raise ValueError("That note was too short to hear.")
-    if len(data) > MAX_BYTES:
-        raise ValueError("That note is too long. Keep it under two minutes.")
+    caption = body.get("caption", "")
+    if not isinstance(caption, str) or len(caption) > 2000:
+        raise ValueError("Keep the caption under 2001 characters.")
+    caption = caption.strip()
     mime = (body.get("mime") or "audio/mp4").split(";")[0].strip().lower()
-    ext = EXTENSIONS.get(mime, "m4a")
+    note_id = body.get("note_id")
+    if note_id is not None and (not isinstance(note_id, str) or
+                                not re.fullmatch(r"[0-9a-f]{32}", note_id)):
+        raise ValueError("Invalid recording ID.")
+    if not config.OPENAI_KEY:
+        raise PermissionError("No OpenAI key is set, so voice notes are off.")
+    files = _parts(body)
 
-    try:
-        got = post_audio(data, f"note.{ext}", mime, config.OPENAI_KEY)
-    except urllib.error.HTTPError as exc:
-        log.warning("voice note: transcription refused, %s", exc.code)
-        raise RuntimeError(f"OpenAI refused the note ({exc.code}).")
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        log.warning("voice note: transcription failed, %s", type(exc).__name__)
-        raise RuntimeError("OpenAI could not be reached. Try again.")
-    _logged(got)
-    text = " ".join(str((got or {}).get("text") or "").split())
-    if not text or not SPOKEN.search(text):
-        log.info("voice note: %d bytes, nothing heard", len(data))
-        raise ValueError("Nothing heard in that note.")
+    def deliver():
+        text = _note_transcript(files, mime)
+        result = {"ok": True, "text": text, "agent": rec["id"]}
+        if body.get("send") is not False:
+            message = f"Caption: {caption}\n\n{text}" if caption else text
+            result["said"] = _deliver(rec, message)["said"]
+        return result
 
-    if body.get("send") is False:
-        log.info("voice note: %d bytes, %d words, written down for %s to check", len(data),
-                 len(text.split()), rec["id"])
-        return {"ok": True, "text": text, "agent": rec["id"]}
-    got = _deliver(rec, text)
-    log.info("voice note: %d bytes, %d words, to %s, %s", len(data), len(text.split()),
-             rec["id"], got["outcome"])
-    return {"ok": True, "text": text, "said": got["said"], "agent": rec["id"]}
+    if note_id is None or body.get("send") is False:
+        return deliver()
+    # A phone can lose the reply after the agent received the note. Store only a receipt.
+    folder = config.VOICE_DIR / "note-receipts"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / note_id
+    digest = hashlib.sha256(json.dumps([rec["id"], caption, mime]).encode())
+    for data in files:
+        digest.update(hashlib.sha256(data).digest())
+    fingerprint = digest.hexdigest()
+    with _NOTE_LOCKS[int(note_id[:2], 16) % len(_NOTE_LOCKS)]:
+        if path.exists():
+            saved = json.loads(path.read_text())
+            if saved["digest"] != fingerprint:
+                raise ValueError("That recording ID belongs to a different note.")
+            return saved["receipt"]
+        result = deliver()
+        receipt = {key: result[key] for key in ("ok", "said", "agent")}
+        receipt["note_id"] = note_id
+        storage.write_text(path, json.dumps({"digest": fingerprint, "receipt": receipt}))
+        return receipt
 
 
 # The most text one approved note may carry. A two minute note is a few hundred words.
@@ -169,7 +220,8 @@ MAX_TEXT = 4000
 
 
 def _deliver(rec, text):
-    outcome = broker.send(rec["id"], f"[Voice note from the owner, transcribed] {text}", wake=True)
+    from . import spoken
+    outcome = broker.send(rec["id"], spoken.message(text), wake=True)
     if outcome not in ("sent", "held"):
         raise RuntimeError(f"{rec['id']} could not be reached.")
     said = f"Sent to {rec['id']}." if outcome == "sent" else f"Held for {rec['id']}."

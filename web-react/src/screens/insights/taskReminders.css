@@ -1,0 +1,18 @@
+.tr-reminders { margin: 24px 0; }
+.tr-segment { display: inline-flex; background: #0f0e0d; border-radius: 999px; padding: 3px; border: 1px solid #262321; margin-bottom: 12px; }
+#screen-insights .tr-segment button { display: inline-flex; align-items: center; gap: 5px; padding: 5px 11px; border-radius: 999px; font: 400 12.5px var(--font-ui); line-height: normal; color: #78716c; border: 0; background: none; min-height: 0; }
+#screen-insights .tr-segment button.on { background: #e7e5e4; color: #0f0e0d; font-weight: 500; }
+#screen-insights .tr-segment button.on.tr-note { background: #e7e5e4; color: #0f0e0d; }
+#screen-insights .tr-segment button.on.tr-off { background: #2a2725; color: #d6d3d1; }
+.tr-row { display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--border); min-height: 44px; font-size: 14px; }
+.tr-row.tr-past, .tr-state, .tr-empty { color: var(--text-dim); }
+.tr-state { margin-left: auto; font-size: 12px; }
+#screen-insights .tr-time, #screen-insights .tr-remove, #screen-insights .tr-add, #screen-insights .tr-editor button { background: none; border: 0; padding: 10px 0; color: inherit; font: inherit; }
+#screen-insights .tr-remove { padding: 10px; font-size: 20px; }
+#screen-insights .tr-add { color: var(--text-dim); font-size: 13px; }
+.tr-empty, .tr-error { font-size: 13px; }
+.tr-editor { margin: 12px 0; display: grid; gap: 8px; font-size: 14px; }
+.tr-editor input { width: 100%; box-sizing: border-box; min-width: 0; padding: 12px; background: #171514; color: #e7e5e4; border: 1px solid #2a2725; border-radius: 6px; font: inherit; color-scheme: dark; }
+.tr-editor > div { display: flex; gap: 24px; }
+.tr-reminders button:disabled { opacity: .5; }
+#screen-insights .tr-add { color: var(--accent); }

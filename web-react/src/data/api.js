@@ -1,3 +1,4 @@
+import { diagnosisRequest } from '../shell/diagnosis'
 /* Every call the console makes to the daemon, in one file.
  *
  * Ported from web/app.js, which is the reference implementation. Same paths, same bodies, same
@@ -12,12 +13,18 @@
 const BASE = (import.meta.env && import.meta.env.VITE_CC_API) || ''
 
 export async function api(path, method = 'GET', body) {
-  const r = await fetch(BASE + path, {
-    method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
-  })
+  // Phone diagnosis: a slow or failed request is kept as a route number, status and times only.
+  const started = performance.now()
+  let r
+  try {
+    r = await fetch(BASE + path, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    })
+  } catch (error) { diagnosisRequest(path, 0, performance.now() - started); throw error }
   const data = await r.json().catch(() => ({}))
+  diagnosisRequest(path, r.status, performance.now() - started, r.headers.get('Server-Timing'))
   if (!r.ok) {
     /* The status goes with the sentence, so a caller can tell a route this daemon does not have
        yet from a route that refused. */
@@ -46,6 +53,9 @@ export const markRead = (id) => api(at(id) + '/read', 'POST', {})
 export const messages = (id, n = 30) => api(`${at(id)}/messages?n=${n}`)
 
 /* Messages typed while the agent slept, still undelivered. */
+export const handoff = (id) => api(at(id) + '/handoff')
+export const giveBack = (id) => api(at(id) + '/handoff', 'DELETE')
+
 export const held = (id) => api(`${at(id)}/held`)
 
 /* What this agent publishes for its own screens. */
@@ -75,6 +85,8 @@ export const health = () => api('/api/health')
 /* What the Integrations screen may say about each service: only what the daemon measured. */
 export const integrations = () => api('/api/integrations')
 export const whoami = () => api('/api/whoami')
+export const focus = () => api('/api/focus')
+export const saveFocus = (settings) => api('/api/focus', 'POST', settings)
 
 /* The plan, voice minutes and each agent's spend, for the Usage section of
  * Config. The daemon keeps the agent part for a minute. */
@@ -95,6 +107,9 @@ export const show = (id) => api(`${at(id)}/show`, 'POST', {})
 
 /* Sleeps it, drops its held mail, forgets its transcript, its server, its port and its jobs. */
 export const forget = (id) => api(`${at(id)}/forget`, 'POST', {})
+/* Proactive mode, one switch per agent (commandcenter/proactive.py). */
+export const proactive = () => api('/api/proactive')
+export const setProactive = (id, on) => api(`${at(id)}/proactive`, 'POST', { on })
 
 /* -- talking to it ---------------------------------------------------------- */
 
@@ -131,8 +146,22 @@ export async function saveCallRecording(sessionId, blob, part) {
   }
 }
 
-export const send = (id, text, wakeIt = false) =>
-  api(`${at(id)}/message`, 'POST', { text, wake: !!wakeIt })
+export async function send(id, text, wakeIt = false, dictated = false) {
+  const result = await api(`${at(id)}/message`, 'POST', { text, wake: !!wakeIt, dictated: !!dictated })
+  // Older and current daemons can report a refused delivery in a successful HTTP response.
+  if (result.ok === false || result.outcome === 'failed') {
+    throw new Error(result.error || 'The daemon could not deliver that.')
+  }
+  return result
+}
+
+/* Threads in an agent's chat (commandcenter/threads.py). */
+export const threads = (id) => api(`${at(id)}/threads`)
+const threadSignalPath = (id) => id ? `${at(id)}/threads/signals` : '/api/threads/signals'
+export const threadSignals = (id, activity) => api(threadSignalPath(id) + (activity ? '?activity=1' : ''))
+export const setThreadSignals = (id, body) => api(threadSignalPath(id), 'POST', body)
+export const threadMessages = (id, tid) => api(`${at(id)}/threads/${tid}/messages`)
+export const threadPost = (id, tid, body) => api(`${at(id)}/threads` + (tid ? '/' + tid : ''), 'POST', body)
 
 /* Which engine runs: "chat" or "terminal". Switching never wakes a sleeping agent. */
 export const setMode = (id, mode) => api(`${at(id)}/mode`, 'POST', { mode })
@@ -156,7 +185,8 @@ export function permLabel(mode) { return PERMISSION_LABELS[mode] || mode }
 /* The models the old console offered, and "default" for the record holding none. The daemon
    passes the string to `claude --model` untouched, so this list is a convenience and not a
    rule: an agent already on a model that is not here keeps it and it is shown as it stands. */
-export const MODELS = ['claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8', 'claude-opus-4-6', 'sonnet', 'haiku']
+// The newest of each family by full name.
+export const MODELS = ['claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']
 
 /* The free provider's models, in the order OpenCode lists them. An OpenCode agent may be on any
    of these; a Claude agent keeps the list above. The picker shows whichever list matches the
@@ -175,6 +205,10 @@ export const OPENCODE_MODELS = [
 ]
 
 const MODEL_LABELS = {
+  'claude-fable-5-2': 'Fable 5.2',
+  'claude-opus-5-5': 'Opus 5.5',
+  'claude-sonnet-5-5': 'Sonnet 5.5',
+  'claude-haiku-5-5': 'Haiku 5.5',
   'opencode/minimax-m3.1-flash-free': 'MiniMax 3.1',
   'opencode/nemotron-3.5-super-vl-free': 'Nemotron 3.5 VL',
   'opencode/beam-free': 'Beam',
@@ -318,7 +352,16 @@ export const routeWhatsapp = (id, agent) => api('/api/whatsapp/chats', 'POST', {
 /* Sending is off unless he turns it on. Agents only draft; he sends a draft, as edited, or drops it. */
 export const saveWhatsappSending = (sending) => api('/api/whatsapp/settings', 'POST', { sending })
 export const whatsappDrafts = () => api('/api/whatsapp/drafts')
-export const sendWhatsappDraft = (id, text) => api(`/api/whatsapp/drafts/${id}/send`, 'POST', { text })
+export const sendWhatsappDraft = (id, text, confirm = false) => api(`/api/whatsapp/drafts/${id}/send`, 'POST', confirm ? { text, confirm: true } : { text })
+/* A send that timed out may have reached the chat, so the daemon refuses a second send until
+   he says so. Both draft cards ask him here: he checks WhatsApp, then confirms. */
+export async function sendWhatsappDraftAsking(id, text) {
+  try { return await sendWhatsappDraft(id, text) } catch (e) {
+    const msg = e.message || ''
+    if (!/confirm to send it again/.test(msg) || !window.confirm(msg + '.\n\nSend it again?')) throw e
+    return sendWhatsappDraft(id, text, true)
+  }
+}
 export const discardWhatsappDraft = (id) => api(`/api/whatsapp/drafts/${id}/discard`, 'POST', {})
 
 /* Email drafts. Agents only draft; his tap sends one (after a minute's undo) or schedules it. */
@@ -327,6 +370,8 @@ export const sendMail = (id, edits) => api(`/api/mail/drafts/${id}/send`, 'POST'
 export const scheduleMail = (id, at, edits) => api(`/api/mail/drafts/${id}/schedule`, 'POST', { ...(edits || {}), at })
 export const cancelMail = (id) => api(`/api/mail/drafts/${id}/cancel`, 'POST', {})
 export const discardMail = (id) => api(`/api/mail/drafts/${id}/discard`, 'POST', {})
+/* His edits, saved as he types, so the agent reads the card as it stands (5 Nov 2026). */
+export const editMail = (id, edits) => api(`/api/mail/drafts/${id}/edit`, 'POST', edits)
 
 export const dictateSettings = () => api('/api/dictate')
 export const saveDictate = (engine) => api('/api/dictate', 'POST', { engine })
@@ -452,6 +497,8 @@ export const taskDismiss = (id) => api(`/api/tasks/${id}/dismiss`, 'POST', {})
 /* The task list: his own tasks, his Yes on a finished one, taking one up again, and the Done
    list ten at a time, older than `before`. */
 export const addMyTask = (title, due, owner) => api('/api/tasks/mine', 'POST', { title, ...(due ? { due } : {}), ...(owner ? { owner } : {}) })
+export const tasksReplied = () => api('/api/tasks/replied')
+export const taskSeen = (id) => api(`/api/tasks/${id}/seen`, 'POST', {})
 export const taskTick = (id) => api(`/api/tasks/${id}/tick`, 'POST', {})
 /* A new due time for one of his own tasks, in seconds. */
 export const taskMove = (id, due) => api(`/api/tasks/${id}/move`, 'POST', { due })
@@ -497,10 +544,10 @@ export default {
   upload,
   posts, markPost,
   api,
-  state, agent, messages, held, agentData, dataByName, jobs, cords, network, health, whoami, usage,
+  state, agent, messages, handoff, giveBack, held, agentData, dataByName, jobs, cords, network, health, whoami, focus, saveFocus, usage,
   recruits, bringBack, adoptSession, memoryList, memoryFile,
-  wake, sleep, stop, hide, show, forget,
-  send, setMode, setPermissionMode, answer, unhold, sendHeld,
+  wake, sleep, stop, hide, show, forget, proactive, setProactive,
+  send, setMode, setPermissionMode, answer, unhold, sendHeld, threads, threadSignals, setThreadSignals, threadMessages, threadPost,
   createAgent, updateAgent, markRead, createJob, runJob, updateJob, deleteJob,
   createCord, hangup, unfile, setServer, speedTest,
   voiceSession, voiceOffer, voiceTool, voiceJudge, voiceSmalltalk, voiceLog, voiceCalls, voiceEnd, voiceEndBeacon,
@@ -510,6 +557,6 @@ export default {
   instructionFiles, instructionFile, saveInstructionFile, restoreInstructionFile,
   inbox, inboxAct, inboxClear, inboxJudge,
   tasks, taskYes, taskPlan, taskNo, taskWhy, taskDismiss, taskSettings, saveTaskSettings,
-  addMyTask, taskTick, taskMove, taskClose, taskReopen, tasksDone,
+  addMyTask, taskTick, tasksReplied, taskSeen, taskMove, taskClose, taskReopen, tasksDone,
   socketUrl, fileUrl, eventsUrl, PERMISSION_MODES,
 }

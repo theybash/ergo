@@ -83,8 +83,10 @@ def _seen(event):
 
 def note(used, resets_at=None):
     """The weekly figure in percent. Past the line, and not yet today: the notice goes."""
+    from . import calm, phone
     now = clock.now()
     today = clock.local().strftime("%Y-%m-%d")
+    held = calm.on()
     with _lock:
         row = _load()
         row.update({"used": round(float(used), 1), "at": now})
@@ -92,13 +94,14 @@ def note(used, resets_at=None):
             row["resets_at"] = resets_at
         mark = line(now, row.get("resets_at"))
         over = row["used"] > mark and row.get("told") != today
-        if over:
+        # Told only when it is told. Marked before the calm check, a notice held in calm mode
+        # was lost for the day: he turned calm off and the next figure found "told" already.
+        if over and not held:
             row["told"] = today
         _save(row)
     if not over:
         return None
-    from . import calm, phone
-    if calm.on():
+    if held:
         log.info("quota: %.0f%% past the line of %.0f%%, held in calm mode", used, mark)
         return None
     log.info("quota: %.0f%% is past the day's line of %.0f%%, the phone is told", used, mark)

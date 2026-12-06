@@ -5,8 +5,10 @@ puts a stand in there.
 """
 
 import base64
+import json
+import subprocess
 
-from commandcenter import broker, config, voicenote
+from commandcenter import broker, config, voicenote, spoken
 from tests import test_voice
 
 AUDIO = base64.b64encode(b"\x00" * 4000).decode()
@@ -40,7 +42,66 @@ class VoiceNote(test_voice.Routes):
         self.assertEqual(self.calls[0]["key"], config.OPENAI_KEY)
         self.assertEqual(self.sent[0]["agent"], "personal-assistant")
         self.assertTrue(self.sent[0]["wake"])
-        self.assertIn("[Voice note from the owner, transcribed] remind me", self.sent[0]["text"])
+        self.assertTrue(self.sent[0]["text"].startswith(spoken.PREFIX + "\nremind me"))
+
+    def test_dictated_messages_keep_the_mark_through_history_and_draft_reload(self):
+        code, _ = self.hit("POST", "/api/agents/personal-assistant/message",
+                           {"text": "buy milk", "wake": True, "dictated": True})
+        self.assertEqual(code, 200)
+        sent = self.sent[-1]["text"]
+        self.assertEqual(sent, spoken.PREFIX + "\nbuy milk")
+        self.transcript_for(self.pa, [self.said(sent, "user")])
+        code, page = self.hit("GET", "/api/agents/personal-assistant/messages")
+        self.assertEqual(code, 200)
+        # A fresh history read has enough information for the same mic, without session memory.
+        self.assertEqual(page["messages"][0]["text"], sent)
+        js = """
+import assert from 'node:assert/strict';
+import {spoken} from './web-react/src/data/spoken.js';
+import {loadDictated,saveDictated,saveText} from './web-react/src/data/drafts.js';
+const store=new Map();globalThis.window={localStorage:{getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)}};
+const row=JSON.parse(process.argv[1]);
+assert.deepEqual(spoken(row.text),{text:'buy milk',dictated:true});
+assert.equal(spoken('quoted: '+row.text).dictated,false);
+saveText('a','buy milk');saveDictated('a',true);saveText('a','buy oat milk');
+assert.equal(loadDictated('a'),true);assert.equal(loadDictated('b'),false);
+saveText('a','');assert.equal(loadDictated('a'),false);
+"""
+        result = subprocess.run(["node", "--input-type=module", "-e", js,
+                                 json.dumps(page["messages"][0])], cwd=config.ROOT,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        code, _ = self.hit("POST", "/api/voice/note/send", {"agent": "personal-assistant", "text": "buy tea"})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.sent[-1]["text"], spoken.PREFIX + "\nbuy tea")
+        from commandcenter import assist
+        memo = assist._compose(self.pa, "buy tea", {}, voice=True)
+        self.assertEqual(memo, spoken.PREFIX + "\n[From the assistant bar] buy tea")
+        code, _ = self.hit("POST", "/api/agents/personal-assistant/message", {"text": "typed"})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.sent[-1]["text"], "typed")
+
+    def test_captioned_parts_deliver_once_after_all_parts_arrive(self):
+        note = {"agent": "personal-assistant", "parts": [AUDIO, AUDIO],
+                "caption": "For tomorrow", "note_id": "a" * 32}
+        attempts = iter([{"text": "first"}, OSError(), {"text": "first"}, {"text": "second"}])
+
+        def transcribe(*args):
+            result = next(attempts)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        voicenote.post_audio = transcribe
+        self.assertEqual(self.hit("POST", "/api/voice/note", note)[0], 502)
+        self.assertEqual(self.sent, [])
+        code, receipt = self.hit("POST", "/api/voice/note", note)
+        self.assertEqual(code, 200)
+        self.assertEqual(receipt["note_id"], note["note_id"])
+        self.assertEqual(self.hit("POST", "/api/voice/note", note), (200, receipt))
+        self.assertEqual([item["text"] for item in self.sent],
+                         [spoken.PREFIX + "\nCaption: For tomorrow\n\nfirst second"])
+        self.assertEqual(self.hit("POST", "/api/voice/note", dict(note, caption="Different"))[0], 400)
 
     def test_a_data_url_is_taken_too(self):
         code, _ = self.hit("POST", "/api/voice/note",

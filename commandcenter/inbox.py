@@ -142,6 +142,7 @@ def _blank(ev):
             "expires": ev.get("expires"), "link": ev.get("link") or "",
             "when": ev.get("when"),
             "ask": ev.get("ask"), "job": ev.get("job"), "kind": ev.get("kind"),
+            "task": ev.get("task"), "posted": ev.get("posted"),
             "added": ev.get("at") or 0.0, "status": "waiting", "decision": None,
             "by": None, "p": None, "told_at": None, "closed": None, "replaced_by": None,
             "changed": ev.get("at") or 0.0}
@@ -161,7 +162,9 @@ def _apply(items, ev):
     item["changed"] = at
     item["by"] = ev.get("by")
     item["p"] = ev.get("p")
-    if kind == "told":
+    if kind == "note_posted":
+        item["posted"] = at
+    elif kind == "told":
         if item["status"] == "waiting":
             item["status"] = "told"
             item["told_at"] = at
@@ -223,8 +226,7 @@ def _held():
 def _write(st, ev):
     ev = dict(ev)
     ev.setdefault("at", clock.now())
-    with open(st["path"], "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(ev) + "\n")
+    logs.append_row(st["path"], json.dumps(ev))
     _apply(st["items"], ev)
     _emit("inbox", {"event": ev["event"], "id": ev.get("id"), "by": ev.get("by"),
                     "summary": _summary(st)})
@@ -260,8 +262,7 @@ def _compact(st):
         else:
             keep.append(line if line.endswith("\n") else line + "\n")
     for month, rows in moved.items():
-        with open(_month_file(month), "a", encoding="utf-8") as fh:
-            fh.writelines(rows)
+        logs.append_row(_month_file(month), "".join(rows))
     tmp = st["path"] + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.writelines(keep)
@@ -337,6 +338,10 @@ def _view(item):
         out["ask"] = item["ask"]
     if item.get("job"):
         out["job"] = item["job"]
+    if item.get("task"):
+        out["task"] = item["task"]
+    if item.get("posted"):
+        out["posted"] = item["posted"]
     if item.get("kind"):
         out["kind"] = item["kind"]
     return out
@@ -385,7 +390,7 @@ def for_call():
         return [{"id": it["id"], "agent": it["agent"], "text": it["text"],
                  "urgency": it["urgency"], "added": it["added"], "when": it.get("when")}
                 for it in _order([it for it in st["items"].values()
-                                  if it["status"] == "waiting"])]
+                                  if it["status"] == "waiting" and it.get("kind") != "note"])]
 
 
 def get(item_id):
@@ -405,7 +410,7 @@ def chat_link(agent):
 
 
 def add(agent, text, urgency="today", expires=None, link=None, ask=None, job=None,
-        judge=True, when=None, kind=None):
+        judge=True, when=None, kind=None, task=None):
     """One item. Returns it, with `duplicate` true when it was already there.
 
     `when` is the time of the item's event, an alarm or a meeting. The item expires soon after it,
@@ -427,7 +432,7 @@ def add(agent, text, urgency="today", expires=None, link=None, ask=None, job=Non
     now = clock.now()
     event = _when(when, now)
     until = _when(expires, now)
-    if until is None:
+    if until is None and kind != "note":
         # A ring lasts RING_SECONDS, so the item outlives its event by that much: a call that rings
         # at 09:59 for a 10:00 meeting still has it when they answer at 10:01. An event already
         # past when the item is added keeps the usual expiry, so the front desk can say it was missed.
@@ -442,10 +447,13 @@ def add(agent, text, urgency="today", expires=None, link=None, ask=None, job=Non
             if ask and item.get("ask") == ask and item["agent"] == agent:
                 return dict(_view(item), duplicate=True)
             if (item["agent"] == agent and item["text"].lower() == same
+                    and item.get("kind") != "note" and kind != "note"
                     and now - item["added"] < DEDUPE_SECONDS):
                 return dict(_view(item), duplicate=True)
         ev = {"event": "added", "id": uuid.uuid4().hex[:10], "agent": agent, "text": text,
               "urgency": urgency, "expires": until, "link": link or chat_link(agent)}
+        if task:
+            ev["task"] = task
         if event is not None:
             ev["when"] = event
         if ask:
@@ -824,7 +832,7 @@ def judge_replace(new_id):
         new = dict(new)
         olders = [dict(it) for it in _order(st["items"].values())
                   if it["id"] != new_id and it["agent"] == new["agent"]
-                  and it["status"] == "waiting" and not it.get("ask")][:12]
+                  and it["status"] == "waiting" and not it.get("ask") and it.get("kind") != "note"][:12]
     if not olders:
         return {"decisions": [], "ran": False}
     answers, why = _jev(replace_payload(new, olders))
@@ -1022,7 +1030,11 @@ def ring_check():
         held["ring"] = {"id": newest["id"], "agent": newest["agent"], "text": newest["text"],
                         "count": len(waiting), "at": now, "call": uuid.uuid4().hex[:12]}
         held["last_ring"] = now
-        held["rung"] = sorted(rung | {it["id"] for it in fresh})[-200:]
+        # The open items only, with no cap. A cap of 200 cut the list by sorting random ids, not
+        # by time, and closed items were never taken out: past 200, a new urgent item whose id
+        # sorted low fell off at once and rang again every 30 seconds.
+        held["rung"] = sorted(i for i in rung | {it["id"] for it in fresh}
+                              if i in st["items"] and st["items"][i]["status"] != "closed")
         _save_pings(held)
         ring = held["ring"]
     log.info("inbox: ringing the owner for %s (%d urgent waiting)", ring["agent"], ring["count"])
@@ -1033,6 +1045,13 @@ def ring_check():
         agentcall.rang(ring)
     except Exception:
         log.exception("inbox: the call record for %s was not written", ring["agent"])
+    # And by Firebase push, which wakes a sleeping phone at once. The stream digest still carries
+    # the ring too; the phone rings once per call id, whichever arrives first.
+    try:
+        from . import fcm
+        fcm.ring(ring)
+    except Exception:
+        log.exception("inbox: the ring push for %s did not start", ring["agent"])
     # Telegram only if the call goes unanswered: a Telegram alert at the same moment covered the
     # call's banner on their phone. Answering means the front desk tells the item, so it is no longer waiting.
     timer = threading.Timer(TELEGRAM_AFTER, _telegram_if_unanswered, args=(ring["id"], ring))
@@ -1049,11 +1068,22 @@ def ring_check():
 TELEGRAM_AFTER = 60.0
 
 
+def _replied(held, item_id):
+    """the owner answered a ring with Decline or "Call me back". The item stays waiting, so the
+    missed call line must know he saw it. Kept for an hour, then dropped."""
+    now = clock.now()
+    seen = {i: at for i, at in (held.get("replied") or {}).items() if now - float(at) < 3600}
+    seen[item_id] = now
+    held["replied"] = seen
+
+
 def _telegram_if_unanswered(item_id, ring):
     with _lock:
         item = _held()["items"].get(item_id)
         waiting = bool(item and item["status"] == "waiting")
-    if not waiting:
+        replied = float((_pings().get("replied") or {}).get(item_id) or 0)
+    # Decline and "Call me back" are answers. A ring rung again after one still counts.
+    if not waiting or replied >= float(ring.get("at") or 0):
         return
     # An agent that rang as itself is named as the caller. Anything else rang as the front desk.
     from . import registry
@@ -1080,6 +1110,7 @@ def callback(item_id, seconds=CALLBACK_SECONDS):
         held.setdefault("callback", {})[item_id] = clock.now() + seconds
         if (held.get("ring") or {}).get("id") == item_id:
             held["ring"] = None
+        _replied(held, item_id)
         _save_pings(held)
     log.info("inbox: The owner asked the front desk to call back about %s in %d minutes", item_id, seconds // 60)
     # Not now is a call not taken. The agent's log keeps it as missed, with its voicemail.
@@ -1100,16 +1131,17 @@ def _call_missed(item_id, how):
         log.exception("inbox: the missed call for %s was not written", item_id)
 
 
-def decline(item_id):
-    """The owner tapped Decline on the phone. The ring stops now; the item stays waiting, so the front desk
-    still reads it on their next call."""
+def decline(item_id, how="declined"):
+    """the owner tapped Decline on the phone, or the phone was busy on another call ("busy"). The
+    ring stops now; the item stays waiting, so the front desk still reads it on his next call."""
     with _lock:
         held = _pings()
         if (held.get("ring") or {}).get("id") == item_id:
             held["ring"] = None
-            _save_pings(held)
-    log.info("inbox: The owner declined the call about %s", item_id)
-    _call_missed(item_id, "declined")
+        _replied(held, item_id)
+        _save_pings(held)
+    log.info("inbox: the call about %s ended: %s", item_id, how)
+    _call_missed(item_id, how)
     try:
         from . import server
         server.feed.poke()
@@ -1187,7 +1219,8 @@ def tick():
     with _lock:
         st = _held()
         _sweep(st)
-        waiting = [it for it in st["items"].values() if it["status"] == "waiting"]
+        waiting = [it for it in st["items"].values()
+                   if it["status"] == "waiting" and it.get("kind") != "note"]
         if not waiting:
             return None
         held = _pings()

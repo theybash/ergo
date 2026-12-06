@@ -66,7 +66,7 @@ in `<ERGO_VAR>/secrets.env`, one `NAME=value` per line:
 ## Who can reach it
 
 There is no login screen. Ergo answers two kinds of address only: this laptop itself, and your
-Tailscale network (100.64.0.0/10). Anyone else gets a 403. Being on your tailnet is the
+Tailscale network (the RFC 6598 shared address range). Anyone else gets a 403. Being on your tailnet is the
 authentication, so keep your tailnet to your own devices.
 
 `install.sh` binds Ergo to 127.0.0.1. To reach it from your phone, publish it to your tailnet:
@@ -160,3 +160,15 @@ Telegram, OpenAI or your phone.
 ## Licence
 
 Apache License 2.0. See `LICENSE` and `NOTICE`.
+
+## Android widgets and console updates
+
+Android includes Tasks, Recorder and Offers home screen widgets. Connect the app to your server in Setup. The recorder keeps a voice note on the phone until the daemon confirms delivery. Supply your own Firebase project if you want push notifications. The event stream also carries updates.
+
+The console adds chat threads, task replies and reminders, local Recall search, diagnostics, and a desktop view for taking over an agent session. Recall reads files inside your configured Ergo house. See [Recall](docs/RECALL-ASSUMPTIONS.md) and [desktop video](docs/DESKTOP-VIDEO.md) for setup.
+
+### Updating a running console
+
+The console can reload request handlers and agent tool definitions with an empty JSON object sent to POST /api/reload. Existing requests finish on the old code. New requests see the new handlers. Connected tool clients receive a tool list change.
+
+Scheduler, broker and engine changes still require a daemon restart. The reload response lists what it can update. A client that does not handle tool list changes must refresh its list.

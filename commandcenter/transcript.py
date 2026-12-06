@@ -20,6 +20,7 @@ first sight and by byte offset after that, never from the top.
 
 import collections
 import json
+import os
 import re
 import threading
 import time
@@ -36,7 +37,9 @@ TEXT_BLOCKS = ("text",)
 
 # Tools whose whole input the chat needs, because it draws them as cards rather than as a call:
 # the agent's question, a card from the show tool, and a feed post, drawn as the feed's card.
-DRAWN_TOOLS = ("AskUserQuestion", "mcp__platform__show", "mcp__platform__feed_post")
+DRAWN_TOOLS = ("AskUserQuestion", "mcp__platform__show", "mcp__platform__feed_post",
+               "mcp__platform__qa_open", "mcp__platform__qa_update", "mcp__platform__qa_fill",
+               "mcp__platform__qa_reply")
 
 # His tap on a choice card comes back to the agent as one machine line, with the id of the call
 # that drew the card. The chat folds it into that card instead of drawing it as his message.
@@ -81,24 +84,34 @@ def tail_lines_at(path, count, max_bytes=8 << 20):
     a line's offset never changes, and the chat keys its rows on it.
     """
     with open(path, "rb") as fh:
-        fh.seek(0, 2)
-        size = fh.tell()
-        block, data, pos = 65536, b"", size
-        while pos > 0 and data.count(b"\n") <= count and (size - pos) < max_bytes:
-            step = min(block, pos)
-            pos -= step
-            fh.seek(pos)
-            data = fh.read(step) + data
-        lines, at = [], pos
-        for ln in data.split(b"\n"):
-            lines.append((at, ln))
-            at += len(ln) + 1
-        # The first piece is only a whole line if the read reached the start of the file.
-        if pos > 0:
-            lines = lines[1:]
-        kept = lines[-count - 1:]
-        start = pos == 0 and len(kept) == len(lines)
-        return size, start, [(off, ln) for off, ln in kept if ln.strip()]
+        return _tail_lines_at(fh, count, max_bytes)
+
+
+def _tail_lines_at(fh, count, max_bytes):
+    fh.seek(0, 2)
+    size = fh.tell()
+    block, data, pos = 65536, b"", size
+    while pos > 0 and data.count(b"\n") <= count and (size - pos) < max_bytes:
+        step = min(block, pos)
+        pos -= step
+        fh.seek(pos)
+        data = fh.read(step) + data
+    # Use the end of the last complete row as the reader's next offset.
+    # A short write may finish between this read and the next refresh.
+    complete = data.rfind(b"\n") + 1
+    if not complete:
+        return pos, pos == 0, []
+    size = pos + complete
+    lines, at = [], pos
+    for ln in data[:complete].split(b"\n"):
+        lines.append((at, ln))
+        at += len(ln) + 1
+    # The first piece is only a whole line if the read reached the start of the file.
+    if pos > 0:
+        lines = lines[1:]
+    kept = lines[-count - 1:]
+    start = pos == 0 and len(kept) == len(lines)
+    return size, start, [(off, ln) for off, ln in kept if ln.strip()]
 
 
 def _blocks(content):
@@ -122,15 +135,29 @@ class Reader:
 
     def __init__(self, rec):
         self.agent_id = rec["id"]
+        self.lock = threading.RLock()
+        self._reset_file()
+
+    def _reset_file(self):
         self.path = None
+        self.identity = None
         self.offset = 0
         self.turns = 0
+        # The size of the newest request the agent sent, and its model: how full the context window
+        # is now. see context window % from the chat's + menu.
+        self.context_now = 0
+        self.context_model = ""
         self.last_message = ""
         self.last_message_at = None
         # The newest few messages with their turn numbers. A cord reads a whole reply from here,
         # because one reply can be several messages with tools between them.
         self.said = collections.deque(maxlen=40)
         self.last_user_at = None
+        # The newest few prompts the agent was given, each with a running number and the turn
+        # count when it went in. A reply to a message starts after the message's own line, and
+        # this is how a waiter finds that line.
+        self.heard = collections.deque(maxlen=40)
+        self.heard_n = 0
         self.tokens = {}          # model -> counters
         self.tools_used = 0
         self.checked = 0.0
@@ -147,6 +174,12 @@ class Reader:
         # counted; its words are not what the agent said to the operator.
         side = bool(entry.get("isSidechain"))
         kind = entry.get("type")
+        att = entry.get("attachment")
+        if kind == "attachment" and isinstance(att, dict) and not side \
+                and att.get("type") == "queued_command" and att.get("commandMode", "prompt") == "prompt":
+            # A message typed while a turn ran, taken into that turn rather than starting one.
+            self._heard(_text_of(att.get("prompt")))
+            return
         msg = entry.get("message")
         if not isinstance(msg, dict):
             return
@@ -161,6 +194,11 @@ class Reader:
             row["output"] += usage.get("output_tokens", 0) or 0
             row["cache_write"] += usage.get("cache_creation_input_tokens", 0) or 0
             row["cache_read"] += usage.get("cache_read_input_tokens", 0) or 0
+            if not side and model != "<synthetic>" and usage:
+                self.context_now = ((usage.get("input_tokens", 0) or 0)
+                                    + (usage.get("cache_creation_input_tokens", 0) or 0)
+                                    + (usage.get("cache_read_input_tokens", 0) or 0))
+                self.context_model = model
 
             for b in _blocks(msg.get("content")):
                 if b.get("type") == "tool_use":
@@ -173,42 +211,52 @@ class Reader:
                     self.last_message = text
                     self.last_message_at = ts
 
-        elif kind == "user" and not side:
+        elif kind == "user" and not side and not (entry.get("isMeta") or entry.get("isCompactSummary")):
             self.last_user_at = ts
+            self._heard(_text_of(msg.get("content")))
+
+    def _heard(self, text):
+        if text:
+            self.heard_n += 1
+            self.heard.append((self.heard_n, self.turns, text))
 
     def refresh(self, rec, first_load=config.CHAT_PAGE):
         """Read whatever is new. Cheap enough to call on every poll."""
+        with self.lock:
+            return self._refresh(rec, first_load)
+
+    def _refresh(self, rec, first_load):
         path = session_file(rec)
         if path is None:
+            if self.path is not None:
+                self._reset_file()
             return self
-        if path != self.path:
-            self.path, self.offset = path, 0
-
         try:
-            size = path.stat().st_size
-        except OSError:
-            return self
-
-        if size < self.offset:
-            # The file shrank, which means it was replaced. Start again rather than read from
-            # an offset that now points into the middle of a line.
-            self.offset = 0
-
-        if self.offset == 0 and size > 0:
-            self.offset, lines = tail_lines(path, first_load * 6)
-        elif size > self.offset:
             with open(path, "rb") as fh:
-                fh.seek(self.offset)
-                chunk = fh.read(size - self.offset)
-            # Stop at the last newline. A partial line means the write is still in progress,
-            # and parsing half a record would drop the whole turn.
-            cut = chunk.rfind(b"\n")
-            if cut == -1:
-                return self
-            self.offset += cut + 1
-            lines = chunk[:cut].split(b"\n")
-        else:
-            self.checked = time.time()
+                # A rename can replace the path between two operations. Get the identity and
+                # bytes from the same open file so a replacement starts at its own offset.
+                info = os.fstat(fh.fileno())
+                size = info.st_size
+                identity = (info.st_dev, info.st_ino)
+                if path != self.path or identity != self.identity or size < self.offset:
+                    self._reset_file()
+                    self.path, self.identity = path, identity
+
+                if not self.offset and size:
+                    self.offset, _, positioned = _tail_lines_at(fh, first_load * 6, 8 << 20)
+                    lines = (line for _, line in positioned)
+                elif size > self.offset:
+                    fh.seek(self.offset)
+                    chunk = fh.read(size - self.offset)
+                    # Leave a partial row for the next refresh.
+                    cut = chunk.rfind(b"\n")
+                    if cut == -1:
+                        return self
+                    self.offset += cut + 1
+                    lines = chunk[:cut].split(b"\n")
+                else:
+                    lines = ()
+        except OSError:
             return self
 
         for line in lines:
@@ -265,9 +313,21 @@ class Reader:
             # made of, and it is not the size of the current context window: cached tokens are
             # counted again each time they are read.
             "context_tokens": t["input"] + t["cache_write"] + t["cache_read"],
+            "context_now": self.context_now,
+            "context_window": context_window(self.context_model),
             "by_model": self.tokens,
             "cost_usd": self.cost(),
         }
+
+
+def context_window(model):
+    """Tokens one request may hold. Measured on 23 Nov 2026: Opus 5, Opus 5.5 and Fable 5.1
+    requests reached 967k to 999k, so the 5-family windows are a million. Older and smaller models
+    get the common 200k; a request bigger than that proves the window bigger."""
+    m = (model or "").lower()
+    if "[1m]" in m or m.startswith(("claude-opus-5", "claude-fable-5", "claude-sonnet-5")):
+        return 1_000_000
+    return 200_000 if m.startswith("claude-") else 0
 
 
 def reader(rec):
@@ -288,6 +348,37 @@ def summary(rec):
 def last_message(rec):
     """What the agent said last. This is the payload a transfer cord carries."""
     return reader(rec).refresh(rec).last_message
+
+
+def last_heard(rec):
+    """The last prompt the agent was given, or an empty string."""
+    r = reader(rec).refresh(rec)
+    return str(r.heard[-1][2] or "") if r.heard else ""
+
+
+def heard_count(rec):
+    """How many prompts the agent has been given so far. A mark for `heard_after`."""
+    return reader(rec).refresh(rec).heard_n
+
+
+def _flat(text):
+    return " ".join(str(text).split())
+
+
+def heard_after(rec, mark, text):
+    """The turn count when `text` went in, if a prompt after `mark` holds it. Else None.
+
+    A message to a busy agent waits, in the mailbox or in the engine's own queue, and the turn
+    already running ends first. Counting from the send read that ending as the reply. Counting
+    from the message's own line does not. A held message can go in merged with others, so the
+    line only has to contain it.
+    """
+    needle = _flat(text)[:200]
+    r = reader(rec).refresh(rec)
+    for n, turns, said in r.heard:
+        if n > mark and needle in _flat(said):
+            return turns
+    return None
 
 
 def said_since(rec, turns):
@@ -334,6 +425,14 @@ def page(rec, count=20):
     # what was asked for.
     _, start, lines = tail_lines_at(path, max(count * 6, 40),
                                     max_bytes=(8 << 20) if count <= 200 else (64 << 20))
+    out = _fold_choices(rows_of(lines))
+    return {"messages": out[-count:], "more": not start or len(out) > count}
+
+
+def rows_of(lines):
+    """The chat rows of some raw lines, each line given with the byte offset where it starts. Each
+    row carries `pos`, its line's offset and its place in that line, so the same line read by a
+    page or by a thread gives the same row."""
     out, done = [], 0
 
     def mark(off):
@@ -412,8 +511,7 @@ def page(rec, count=20):
                             "error": bool(block.get("is_error")),
                             "text": _short(body, limit=1200)})
     mark(off)
-    out = _fold_choices(out)
-    return {"messages": out[-count:], "more": not start or len(out) > count}
+    return out
 
 
 def _fold_choices(rows):

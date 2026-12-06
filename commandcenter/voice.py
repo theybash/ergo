@@ -25,7 +25,9 @@ import base64
 import contextlib
 import contextvars
 import binascii
+import datetime
 import json
+import math
 import re
 import threading
 import time
@@ -36,7 +38,7 @@ import uuid
 from pathlib import Path
 
 from . import (broker, clock, config, cron, data, inbox, live, logs, memory, network, registry,
-               transcript)
+               storage, transcript)
 
 log = logs.get(__name__)
 
@@ -269,8 +271,7 @@ def say_down(who, text):
         return None
     row = {"at": clock.now(), "who": who if who in WHO else "voice", "text": text}
     with _lock:
-        with open(_calls_file(), "a") as fh:
-            fh.write(json.dumps(row) + "\n")
+        logs.append_row(_calls_file(), json.dumps(row), durable=True)
     return row
 
 
@@ -306,16 +307,37 @@ def _today():
     return clock.local().strftime("%Y-%m-%d")
 
 
-def usage():
-    """Seconds spent today. A new day starts at nought rather than carrying yesterday forward."""
+def _usage_state():
+    today = _today()
+    yesterday = (datetime.date.fromisoformat(today) - datetime.timedelta(days=1)).isoformat()
     try:
         held = json.loads(_usage_file().read_text())
     except (OSError, ValueError):
         held = {}
-    if held.get("day") != _today():
-        return {"day": _today(), "seconds": 0.0, "calls": 0}
-    return {"day": held["day"], "seconds": float(held.get("seconds") or 0.0),
-            "calls": int(held.get("calls") or 0)}
+    if not isinstance(held, dict):
+        held = {}
+    charged = held.get("charged")
+    if not isinstance(charged, dict):
+        charged = {}
+    current = held if held.get("day") == today else {}
+    return {"day": today, "seconds": _duration(current.get("seconds")),
+            "calls": int(current.get("calls") or 0),
+            "charged": {day: charged[day] for day in (yesterday, today)
+                        if isinstance(charged.get(day), dict)}}
+
+
+def _duration(value):
+    try:
+        seconds = float(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return max(0.0, seconds) if math.isfinite(seconds) else 0.0
+
+
+def usage():
+    """Seconds and calls spent today."""
+    held = _usage_state()
+    return {key: held[key] for key in ("day", "seconds", "calls")}
 
 
 def budget():
@@ -330,10 +352,10 @@ def budget():
 def spend(seconds, calls_delta=0):
     """Add to today's total. Returns the budget as it stands afterwards."""
     with _lock:
-        held = usage()
-        held["seconds"] = round(held["seconds"] + max(0.0, float(seconds or 0.0)), 2)
+        held = _usage_state()
+        held["seconds"] = round(held["seconds"] + _duration(seconds), 2)
         held["calls"] = held["calls"] + int(calls_delta or 0)
-        _usage_file().write_text(json.dumps(held))
+        storage.write_text(_usage_file(), json.dumps(held), mode=0o600)
     return budget()
 
 
@@ -511,7 +533,7 @@ def _calm_block():
 
 # Their task list stays out of the opening. It added up to 5 tasks, each with "done, move it or drop
 # it", after every untold item, and the 18 October opening ran to 200 words. The front desk still owns the
-# list (The owner, 18 October 2026: "owning my task lists is important"), and opens it with the
+# list, and opens it with the
 # his_tasks tool when they ask.
 TASKS_LINE = ("Their task list is not in this prompt. Do not raise it. When they ask about their tasks, "
               "the backend has them.")
@@ -949,7 +971,7 @@ def propose_tell(agent, text, call_id, now=False, busy=False):
     ones. Ask reads it back and waits; Auto confirms it at once. The agent is the call's own.
 
     Kept for the end of the call, unless they asked for it now. Now, into an agent that is in the
-    middle of its work, is theirs to choose every time (The owner, 20 October 2026: "Do you still want
+    middle of its work, is theirs to choose every time ("Do you still want
     to inject it into the context? That gives me more control"), so that one is never confirmed
     by Auto: `choose` says so.
     """
@@ -1288,13 +1310,22 @@ def _page_data(rec, name):
 # because a file read aloud is a page, and because a tool that can walk a tree is a tool that can
 # walk into somewhere it should not.
 
-# Refused wherever they appear, as a whole path component. These are the four places a credential
-# lives on this machine, plus the one file that holds the OpenAI key itself.
-DENY_NAMES = frozenset({"secrets.env", ".env", ".creds", ".ssh", ".gnupg"})
+# Refused wherever they appear, as a whole path component: where a credential lives on this
+# machine. The first list missed Claude's and Codex's logins and the GitHub CLI's token (9 Nov
+# 2026), so "read me ~/.config/gh/hosts.yml" read a token aloud into the voice model's context.
+DENY_NAMES = frozenset({
+    "secrets.env", ".env", ".creds", ".ssh", ".gnupg",
+    ".credentials.json", "auth.json", "hosts.yml", ".netrc", ".git-credentials",
+    "credentials", "credentials.json", "token.json", ".pgpass", "keystore",
+    "tokens", "google-chrome", "chromium", ".mozilla", "browser-profiles",
+})
+
+# Key files, by their ending.
+DENY_SUFFIXES = (".pem", ".key", ".keystore", ".jks", ".p12", ".pfx")
 
 # Refused as two components in a row, because var/secrets is a folder rather than a name and the
 # files inside it are called ordinary things.
-DENY_PAIR = ("var", "secrets")
+DENY_PAIRS = frozenset({("var", "secrets"), ("var", "browsers"), (".config", "gh")})
 
 # One page. The voice reads the start of a file and offers the rest, the way a person would.
 READ_LINES = 200
@@ -1315,7 +1346,12 @@ def _denied_name(parts):
     lowered = [str(part).lower() for part in parts]
     if any(part in DENY_NAMES for part in lowered):
         return True
-    return any(pair == DENY_PAIR for pair in zip(lowered, lowered[1:]))
+    if lowered and lowered[-1].endswith(DENY_SUFFIXES):
+        return True
+    # .env.local, .env.production: the same secrets under a longer name.
+    if any(part.startswith(".env.") for part in lowered):
+        return True
+    return any(pair in DENY_PAIRS for pair in zip(lowered, lowered[1:]))
 
 
 def _under_root(resolved):
@@ -2227,12 +2263,6 @@ def see_image(data_url, text=None):
     return {"said": said}
 
 
-# What each session has already been charged. A pause ends one session and a resume opens another,
-# so a call now ends more than once, and the browser also posts the seconds again when the overlay
-# unmounts after a pause. Charging by session id rather than by post makes the repeat free.
-_charged = {}
-
-
 # How a call ended, as the browser says it. One short word, and only these, so a body nobody
 # checked cannot write anything else into the log.
 #
@@ -2240,7 +2270,8 @@ _charged = {}
 #   back      the phone's back button             hidden    the tab stayed hidden 20 seconds
 #   cap       the session ceiling                 silence   nobody spoke for the setting
 #   pause     the Pause button                    wait      the call paused itself on an agent
-WHYS = ("hangup", "back", "pagehide", "hidden", "silence", "cap", "pause", "wait")
+# "asked": he said hang up; "tool": the voice chose end_call (14 Nov 2026, so the log tells them apart).
+WHYS = ("hangup", "asked", "tool", "back", "pagehide", "hidden", "silence", "cap", "pause", "wait", "error")
 
 
 def end_session(session_id, seconds, why=None):
@@ -2253,26 +2284,24 @@ def end_session(session_id, seconds, why=None):
 
     `why` is how it ended, one of WHYS. Anything else is left out of the log line.
     """
-    try:
-        seconds = max(0.0, float(seconds or 0.0))
-    except (TypeError, ValueError):
-        seconds = 0.0
+    seconds = _duration(seconds)
     key = (session_id or "").strip() if isinstance(session_id, str) else ""
     how = why if isinstance(why, str) and why in WHYS else ""
-    again = False
     with _lock:
-        if key:
-            again = key in _charged
-            already = _charged.get(key, 0.0)
-            owing = max(0.0, seconds - already)
-            _charged[key] = max(already, seconds)
-        else:
-            # No id, so there is nothing to recognise it by. Charged as it comes.
-            owing = seconds
+        held = _usage_state()
+        charged = held["charged"]
+        again = bool(key and any(key in day for day in charged.values()))
+        already = max((_duration(day.get(key)) for day in charged.values()), default=0.0) if key else 0.0
+        owing = max(0.0, seconds - already)
+        if owing or (key and not again):
+            if key:
+                charged.setdefault(held["day"], {})[key] = seconds
+            held["seconds"] = round(held["seconds"] + owing, 2)
+            storage.write_text(_usage_file(), json.dumps(held), mode=0o600)
     if again and not owing:
         log.info("voice session %s ended again%s, ignored", key, f" by {how}" if how else "")
         return budget()
-    left = spend(owing)
+    left = budget()
     if owing:
         from . import openai_log
         openai_log.record("calls", config.VOICE_MODEL, seconds=owing)
@@ -2283,10 +2312,9 @@ def end_session(session_id, seconds, why=None):
 
 
 def reset():
-    """Forget the proposals and the charges held in memory. For tests, and for nothing else."""
+    """Forget the proposals held in memory. For tests."""
     with _lock:
         _proposals.clear()
-        _charged.clear()
 
 
 # -- recordings ------------------------------------------------------------------------
@@ -2302,10 +2330,14 @@ def recordings_dir():
     return config.VOICE_DIR / "recordings"
 
 
-# Pieces of a session's recording on their way in: session id -> [path, next piece expected].
-# The app sends a piece every ten seconds during the call, so a call that drops keeps what it had
-# (The owner, 21 October 2026: many calls had no recording, because it went up only on a clean close).
-_pieces = {}
+# Pieces of a session's recording on their way in. The app sends a piece every ten seconds during
+# the call, so a call that drops keeps what it had (many calls had no
+# recording, because it went up only on a clean close). Each session keeps a small file on disk
+# with its recording's path and the last piece written, so a restart forgets nothing.
+
+
+def _pieces_file(session_id):
+    return recordings_dir() / ".pieces" / f"{session_id}.json"
 
 
 def save_recording(session_id, stream, length, part=None):
@@ -2352,25 +2384,46 @@ def save_recording(session_id, stream, length, part=None):
 
 
 def _save_piece(session_id, fresh, stream, length, part):
-    """One piece, appended in order. Piece 0 opens the file at `fresh`. A piece sent twice is kept
-    once; a lost piece leaves a gap, not a refusal of every piece after it."""
+    """One piece, appended in order. The first piece seen opens the file at `fresh`. A piece at or
+    below the last one written is kept once and never appended again, even after a restart. A
+    piece after a gap is appended; a piece that arrives after a later one is dropped, since an
+    earlier piece written after a later one would break the file."""
     data = stream.read(length)
     if len(data) != length:
         raise ValueError("the recording arrived cut short")
+    side = _pieces_file(session_id)
     with _lock:
-        held = _pieces.get(session_id)
-        if held is None:
+        try:
+            held = json.loads(side.read_text())
+            path, last = Path(held["path"]), int(held["last"])
+        except (OSError, ValueError, KeyError, TypeError):
+            path, last = fresh, -1
             if part != 0:
-                raise ValueError("a piece of a recording that never started")
-            held = _pieces[session_id] = [fresh, 0]
-        path, expected = held
-        if part < expected:
+                log.warning("recording: %s starts at piece %d; kept on %s", session_id, part,
+                            path.name)
+        if part <= last:
             return path
         if path.exists() and path.stat().st_size + length > RECORDING_MAX:
             raise ValueError("a recording over 200 MB")
         with open(path, "ab") as fh:
             fh.write(data)
-        held[1] = part + 1
+        side.parent.mkdir(parents=True, exist_ok=True)
+        tmp = side.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"path": str(path), "last": part}))
+        tmp.replace(side)
     if part == 0:
         log.info("recording: %s started", path.name)
+        _prune_pieces(side)
     return path
+
+
+def _prune_pieces(keep):
+    """Drop the piece files of calls over two days old, so the folder does not grow by one file
+    per call for ever. A new call's first piece is the moment to do it."""
+    cutoff = time.time() - 2 * 86400
+    for f in keep.parent.glob("*.json"):
+        try:
+            if f != keep and f.stat().st_mtime < cutoff:
+                f.unlink()
+        except OSError:
+            pass

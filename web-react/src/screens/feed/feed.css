@@ -4,6 +4,9 @@
 
 .fd { max-width: 620px; margin: 0 auto; padding-bottom: 96px; }
 .fd-head { font: 400 30px/1.1 var(--font-display); padding: 18px 16px 10px; margin: 0; border-bottom: 1px solid var(--border); }
+.fd-top { display: flex; align-items: flex-end; justify-content: space-between; padding-right: 14px; border-bottom: 1px solid var(--border); }
+.fd-top .fd-head { flex: 1; min-width: 0; border-bottom: 0; }
+.fd-top .af-open { align-self: flex-end; margin-bottom: 10px; }
 .fd-empty { color: var(--text-faint); font-size: 14px; line-height: 1.5; padding: 24px 16px; margin: 0; }
 
 .fd-post { display: flex; gap: 12px; padding: 14px 16px 10px; border-bottom: 1px solid var(--border); }
@@ -71,3 +74,14 @@ button.fd-src { width: 100%; border: 0; background: none; font: inherit; text-al
 
 /* The same post in the agent's chat: framed, no face, no line under it. */
 .fd-post.in-chat { border: 1px solid var(--border-hi); border-radius: 18px; padding: 12px 14px 6px; margin: 10px 0; max-width: 560px; }
+
+/* A post's words as markdown and maths, drawn by the chat's renderer (   "on feed the markdown does not render"). */
+.fd-md { white-space: normal; }
+.fd-md p { margin: 0 0 10px; }
+.fd-md > div > :last-child { margin-bottom: 0; }
+.fd-md ol, .fd-md ul { margin: 0 0 10px; padding-left: 20px; }
+.fd-md li { margin-bottom: 4px; }
+.fd-md strong { font-weight: 600; }
+.fd-md h3 { margin: 0 0 6px; font-size: 17px; }
+.fd-md code:not(pre code) { background: var(--surface-hi); border: 1px solid var(--border); border-radius: 6px; padding: 0 4px; font-size: 12.5px; }
+.fd-md a { color: var(--accent); }

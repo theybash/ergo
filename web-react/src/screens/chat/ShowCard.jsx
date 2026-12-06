@@ -18,8 +18,11 @@ import ChoiceCard from './ChoiceCard'
 import Post from '../feed/Post'
 import usePosts from '../../data/postsStore'
 import useFleet from '../../data/useFleet'
-import { POST_TOOL } from './show'
+import { POST_TOOL, QA_TOOLS, QA_REPLY_TOOL } from './show'
+import { QAReply } from './QABubble'
+import QACard, { useNewest } from '../feed/QACard'
 import TasksCard from './TasksCard'
+import ElementFrame from './ElementFrame'
 import './show.css'
 
 function read(row) {
@@ -70,6 +73,36 @@ function part(value) {
   return value && typeof value === 'object' ? value : null
 }
 
+/* A Q&A row in the chat: its opening, an update or an answer from a call. Each draws the live card;
+   only the newest in the chat draws it in full. */
+function QARow({ row, agent }) {
+  const posts = usePosts()
+  const fleet = useFleet()
+  const [toast, setToast] = useState('')
+  useEffect(function () {
+    if (!toast) { return undefined }
+    const t = window.setTimeout(function () { setToast('') }, 1600)
+    return function () { window.clearTimeout(t) }
+  }, [toast])
+  let input = null
+  try { input = JSON.parse(row.inputRaw || 'null') } catch { input = null }
+  input = input && typeof input === 'object' ? input : {}
+  const title = String(input.title || '').trim()
+  const held = posts.list.find(function (p) {
+    return p.agent === agent && p.qa && (input.qa_id ? p.qa_id === input.qa_id : p.text === title)
+  })
+  const full = useNewest(held ? held.qa_id : null, row.at || '')
+  if (!held) { return null }
+  const rec = (fleet.agents || []).find(function (a) { return a.id === agent })
+  if (!full) { return <QACard qa={held.qa} name={(rec && rec.name) || agent} folded /> }
+  return (
+    <>
+      <Post post={held} agent={rec} inChat onToast={setToast} />
+      <div className={'fd-toast' + (toast ? ' on' : '')} role="status">{toast}</div>
+    </>
+  )
+}
+
 function FeedCard({ row, agent }) {
   const posts = usePosts()
   const fleet = useFleet()
@@ -85,7 +118,7 @@ function FeedCard({ row, agent }) {
   const id = agent
   const rec = (fleet.agents || []).find(function (a) { return a.id === id })
   const text = String(input.text).trim()
-  const held = posts.list.find(function (p) { return p.agent === id && p.text === text })
+  const held = posts.list.find(function (p) { return p.agent === id && p.text === text && !p.qa })
   const media = part(input.media)
   const post = held || {
     agent: id, text: text, kind: input.kind || '', link: part(input.link), draft: part(input.draft),
@@ -100,11 +133,17 @@ function FeedCard({ row, agent }) {
 }
 
 export default function ShowCard({ row, agent }) {
+  if (row.tool === QA_REPLY_TOOL) { return <QAReply row={row} /> }
+  if (QA_TOOLS.includes(row.tool)) { return <QARow row={row} agent={agent} /> }
   if (row.tool === POST_TOOL) { return <FeedCard row={row} agent={agent} /> }
   const card = read(row)
   if (!card) { return null }
   if (card.kind === 'choice') { return <ChoiceCard data={card.data} row={row} agent={agent} /> }
   if (card.kind === 'tasks') { return <TasksCard data={card.data} /> }
   if (card.kind === 'report') { return <Report data={card.data} /> }
+  // Any other kind is a genui element the agent wrote (views/<agent>/genui, or views/genui).
+  if (/^[a-z0-9][a-z0-9-]{0,40}$/.test(String(card.kind || ''))) {
+    return <ElementFrame agent={agent} name={card.kind} data={card.data} />
+  }
   return null
 }

@@ -62,29 +62,82 @@ function resampler(from, rate, out) {
    and pass on silence: that was a dictation with a flat line and no words. So the context, the
    microphone and the audio tap start at once, the key and the connection come in the background,
    and what he says before the connection is up is held and sent the moment it opens. */
-export function start(hooks) {
+export function start(hooks, signal) {
   const ctx = new (window.AudioContext || window.webkitAudioContext)()
   ctx.resume().catch(function () {})
   const sessionP = dictateSession()
   const micP = navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
-  const tapP = ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' })))
+  const worklet = ctx.audioWorklet
+  let tapP = Promise.resolve()
+  if (worklet) {
+    const url = URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' }))
+    tapP = worklet.addModule(url).finally(function () { URL.revokeObjectURL(url) })
+  }
   // The answers may come after a cancel; nobody is waiting on these, so they are not reported.
   sessionP.catch(function () {}); tapP.catch(function () {})
-  return open(ctx, sessionP, micP, tapP, hooks)
+  return open(ctx, sessionP, micP, tapP, hooks, signal)
 }
 
-async function open(ctx, sessionP, micP, tapP, hooks) {
+async function open(ctx, sessionP, micP, tapP, hooks, signal) {
   let stream
+  let src, tick, tap, rec
+  let held = [], feed = null
+  let closed = false
+  const chunks = []
+
+  function stopTap() {
+    feed = null
+    held = []
+    if (tap) {
+      tap.port.onmessage = null
+      tap.port.close()
+      src.disconnect(tap)
+      tap = null
+    }
+  }
+
+  function closeMic() {
+    if (closed) return
+    closed = true
+    signal?.removeEventListener('abort', cancelOpening)
+    window.clearInterval(tick)
+    stopTap()
+    stream?.getTracks().forEach(function (t) { t.stop() })
+    ctx.close().catch(function () {})
+  }
+
+  function dropRec() {
+    if (!rec) return
+    rec.ondataavailable = null
+    try { rec.stop() } catch { /* gone */ }
+    rec = null
+  }
+
+  function cancelOpening() {
+    dropRec()
+    closeMic()
+  }
+
+  function checkOpen() {
+    if (closed) throw new DOMException('Dictation was cancelled.', 'AbortError')
+  }
+
+  signal?.addEventListener('abort', cancelOpening, { once: true })
+  if (signal?.aborted) cancelOpening()
   try {
     stream = await micP
   } catch (e) {
-    ctx.close().catch(function () {})
+    checkOpen()
+    closeMic()
     throw new Error(e && e.name === 'NotAllowedError'
       ? 'Ergo may not use the microphone. Allow it in the app settings.'
       : 'The microphone did not open.')
   }
+  if (closed) stream.getTracks().forEach(function (t) { t.stop() })
+  checkOpen()
   if (ctx.state !== 'running') { await ctx.resume().catch(function () {}) }
-  const src = ctx.createMediaStreamSource(stream)
+  checkOpen()
+  src = ctx.createMediaStreamSource(stream)
   const meter = ctx.createAnalyser(); meter.fftSize = 512
   src.connect(meter)
   const wave = new Uint8Array(meter.fftSize)
@@ -95,7 +148,7 @@ async function open(ctx, sessionP, micP, tapP, hooks) {
      gives exact zeros, never room noise: three seconds of them gets a note. And four seconds of
      speech with no word back means the connection is lost. */
   let quiet = 0, spoken = 0, onLive = false, words = false, broken = ''
-  const tick = window.setInterval(function () {
+  tick = window.setInterval(function () {
     meter.getByteTimeDomainData(wave)
     let peak = 0
     for (let i = 0; i < wave.length; i++) peak = Math.max(peak, Math.abs(wave[i] - 128) / 128)
@@ -109,7 +162,6 @@ async function open(ctx, sessionP, micP, tapP, hooks) {
   // and a live engine that loses its connection falls back to it, so nothing said is lost.
   const types = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
   const type = types.find(function (t) { return window.MediaRecorder && MediaRecorder.isTypeSupported(t) })
-  let rec = null, chunks = []
   try {
     rec = new MediaRecorder(stream, type ? { mimeType: type } : undefined)
     rec.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data) }
@@ -117,38 +169,36 @@ async function open(ctx, sessionP, micP, tapP, hooks) {
   } catch { rec = null }
 
   // The tap, and the audio it gives held until there is somewhere to send it.
-  let held = [], feed = null
   try {
-    await tapP
-    const tap = new AudioWorkletNode(ctx, 'ergo-tap')
-    src.connect(tap)
-    tap.port.onmessage = function (e) { if (feed) { feed(e.data) } else { held.push(e.data) } }
+    if (ctx.audioWorklet) {
+      await tapP
+      checkOpen()
+      const node = new AudioWorkletNode(ctx, 'ergo-tap')
+      src.connect(node)
+      tap = node
+      tap.port.onmessage = function (e) { if (feed) { feed(e.data) } else { held.push(e.data) } }
+    }
   } catch { /* no worklet: the live engines cannot work, the recorder still can */ }
 
-  let closed = false
-  function closeMic() {
-    if (closed) return
-    closed = true
-    window.clearInterval(tick)
-    feed = null; held = []
-    stream.getTracks().forEach(function (t) { t.stop() })
-    ctx.close().catch(function () {})
-  }
+  checkOpen()
   hooks.ready()
 
   let s
   try {
     s = await sessionP
   } catch (e) {
-    closeMic()
+    cancelOpening()
     throw e
   }
-  if (s.engine === 'record') { return recordOnly(rec, chunks, hooks, closeMic) }
-  const dropRec = function () { if (rec) { rec.ondataavailable = null; try { rec.stop() } catch { /* gone */ } rec = null } }
-
+  checkOpen()
+  signal?.removeEventListener('abort', cancelOpening)
+  if (s.engine === 'record' || !tap) {
+    stopTap()
+    return recordOnly(rec, chunks, hooks, closeMic)
+  }
   const finals = []
   let draft = ''
-  let finished = null, ending = false, up = false
+  let finished = null, ending = false, discarded = false, up = false
   const said = function () { hooks.text(finals.join(' ').trim(), draft) }
   const ws = s.protocols ? new WebSocket(s.url, s.protocols) : new WebSocket(s.url)
   // The minutes this stream was open go to the OpenAI usage log. Only the browser knows them.
@@ -169,7 +219,7 @@ async function open(ctx, sessionP, micP, tapP, hooks) {
   lose = function (why) {
     if (broken || closed) return
     broken = why
-    feed = null
+    stopTap()
     try { ws.close() } catch { /* gone */ }
     note(why)
     // The box says it too, and keeps saying it after the note goes.
@@ -177,7 +227,9 @@ async function open(ctx, sessionP, micP, tapP, hooks) {
   }
   if (broken) { const why = broken; broken = ''; lose(why) }
   ws.onmessage = async function (ev) {
+    if (discarded) return
     const text = typeof ev.data === 'string' ? ev.data : await ev.data.text()
+    if (discarded) return
     let m
     try { m = JSON.parse(text) } catch { return }
     if (s.engine === 'openai') {
@@ -213,18 +265,22 @@ async function open(ctx, sessionP, micP, tapP, hooks) {
     return true
   })
 
+  function finishRecording() {
+    ending = true
+    stopTap()
+    const shown = (finals.join(' ') + ' ' + draft).trim()
+    try { ws.close() } catch { /* gone */ }
+    return writeDown(rec, chunks, hooks, closeMic).then(function (got) { return got || shown })
+  }
+
   return {
     maxSeconds: s.max_seconds,
     done: function () {
+      if (ws.readyState !== 1) { return finishRecording() }
       return live.then(function (ok) {
+        if (!ok || broken || ws.readyState !== 1) { return finishRecording() }
         // Whatever arrived up to this tap is in; the microphone stops now.
-        feed = null
         ending = true
-        const shown = (finals.join(' ') + ' ' + draft).trim()
-        if (!ok || broken) {
-          try { ws.close() } catch { /* gone */ }
-          return writeDown(rec, chunks, hooks, closeMic).then(function (got) { return got || shown })
-        }
         dropRec()
         closeMic()
         return new Promise(function (resolve) {
@@ -237,7 +293,13 @@ async function open(ctx, sessionP, micP, tapP, hooks) {
         })
       })
     },
-    cancel: function () { ending = true; dropRec(); closeMic(); try { ws.close() } catch { /* gone */ } },
+    cancel: function () {
+      discarded = true
+      ending = true
+      dropRec()
+      closeMic()
+      try { ws.close() } catch { /* gone */ }
+    },
   }
 }
 
@@ -254,7 +316,7 @@ function writeDown(rec, chunks, hooks, closeMic) {
         resolve((got && got.text) || '')
       } catch { resolve('') }
     }
-    rec.stop()
+    try { rec.stop() } catch { closeMic(); resolve('') }
   })
 }
 

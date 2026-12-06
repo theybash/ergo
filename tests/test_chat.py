@@ -6,9 +6,11 @@ a document. The broker tests use a fake `claude` that speaks the same stream-jso
 path can run with no model, no money and no waiting.
 """
 
+import unittest
 import json
 import time
 from pathlib import Path
+from unittest import mock
 
 from commandcenter import broker, chat, config, registry
 from tests.harness import Case
@@ -180,9 +182,45 @@ class Parsing(Case):
         self.assertEqual(out[-2:], [{"t": "ask_done", "id": "r4"}, {"t": "settled"}])
         self.assertEqual(stream.pending(), [])
 
+    def test_claude_can_cancel_a_card_while_the_turn_continues(self):
+        from commandcenter import chat
+
+        frames = []
+        stream = chat.Stream(frames.append)
+        stream.turn_started()
+        for rid in ("first", "second"):
+            stream.handle({"type": "control_request", "request_id": rid,
+                           "request": {"subtype": "can_use_tool", "tool_name": "Bash"}})
+        stream.handle({"type": "control_cancel_request", "request_id": "first"})
+        self.assertEqual(frames[-1], {"t": "ask_done", "id": "first"})
+        self.assertEqual([frame["id"] for frame in stream.pending()], ["second"])
+        self.assertEqual(stream.state, "thinking")
+
     def test_a_line_that_is_not_json_is_dropped(self):
         out, _ = frames_for(["", "not json at all", "{"])
         self.assertEqual(out, [])
+
+
+    def test_the_engine_finishes_a_short_write_before_sending_the_next_line(self):
+        import json
+        import threading
+        from types import SimpleNamespace
+        from commandcenter.chat import ChatEngine
+
+        data = bytearray()
+
+        def write(piece):
+            part = piece[:7]
+            data.extend(part)
+            return len(part)
+
+        engine = ChatEngine.__new__(ChatEngine)
+        engine._writing = threading.Lock()
+        engine.alive = lambda: True
+        engine.proc = SimpleNamespace(stdin=SimpleNamespace(write=write, flush=lambda: None))
+        message = {"type": "user", "message": {"role": "user", "content": "a long message"}}
+        self.assertTrue(engine._write(message))
+        self.assertEqual(bytes(data), (json.dumps(message) + "\n").encode())
 
 
 class CommandLine(Case):
@@ -416,6 +454,32 @@ class Switching(Fake):
         self.assertEqual(list(rows), ["box"])
         self.assertEqual(rows["box"]["engine"], "chat")
 
+    def test_a_second_message_during_the_swap_waits_and_starts_no_engine_beside_the_terminal(self):
+        """The terminal leaves the record before its process is gone. A second message in that
+        wait used to see no terminal and start the chat engine on a session still held."""
+        import threading
+        term = self.idle_terminal()
+        slow, starts, real_start = broker._wait_gone, [], broker.start_chat
+
+        def wait_gone(t, *a, **k):
+            time.sleep(0.5)
+            return slow(t, *a, **k)
+
+        def start_chat(aid):
+            starts.append(term.alive())
+            return real_start(aid)
+
+        with mock.patch.object(broker, "_wait_gone", wait_gone), \
+                mock.patch.object(broker, "start_chat", start_chat):
+            first = threading.Thread(target=broker.send, args=("box", "one"))
+            first.start()
+            self.assertTrue(self.until(lambda: broker.get("box") is None))
+            self.assertEqual(broker.send("box", "two"), "sent")
+            first.join(10)
+
+        self.assertEqual(starts, [False, False], "no engine started while the terminal lived")
+        self.assertEqual(list(broker.snapshot()), ["box"])
+
     def test_the_person_is_told_once_that_the_terminal_was_closed(self):
         """A screen that vanishes with no explanation reads as a fault. It is said, and said once,
         before the message is echoed, so the reason arrives before the wait does."""
@@ -647,6 +711,20 @@ class Asking(Fake):
         broker.answer("box", ask["id"], allow=True)
         self.assertEqual(broker.pending_asks("box"), [], "answered, so there is nothing to redraw")
 
+    def test_reconnect_drops_a_card_answered_during_snapshot_replay(self):
+        from commandcenter import server
+        from unittest.mock import Mock, patch
+
+        self.agent("box")
+        handler = server.Handler.__new__(server.Handler)
+        sock = Mock()
+        sock.recv.return_value = None
+        frame = {"t": "ask", "id": "withdrawn", "kind": "perm"}
+        with patch.object(broker, "pending_asks", side_effect=[[frame], []]):
+            handler.agent_socket("box", sock, {})
+        self.assertIn(frame, [item.args[0] for item in sock.send_json.call_args_list])
+        sock.send_json.assert_any_call({"t": "ask_done", "id": "withdrawn"})
+
     def test_the_engine_dying_takes_the_card_with_it_and_says_so(self):
         """Nothing is left on the screen that a tap cannot answer, and the loss is said once. A
         card that vanishes on its own looks like an answer that was sent."""
@@ -725,6 +803,56 @@ class Asking(Fake):
             lambda: {"t": "live", "phase": "delta", "text": "you said hello"} in got), got)
 
 
+    def test_stop_finishes_before_a_follow_up_message_reaches_the_engine(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        got, _ = self.stopped()
+        engine = broker.chat("box")
+        interrupt_waiting = threading.Event()
+        release_interrupt = threading.Event()
+        sender_started = threading.Event()
+
+        def no_ack(*args):
+            interrupt_waiting.set()
+            if not release_interrupt.wait(3):
+                raise AssertionError("the test left the interrupt waiting")
+            return None
+
+        def send():
+            sender_started.set()
+            return broker.send("box", "hello after stop")
+
+        with mock.patch.object(engine, "request", side_effect=no_ack), ThreadPoolExecutor(2) as pool:
+            stop = pool.submit(broker.stop, "box")
+            try:
+                self.assertTrue(interrupt_waiting.wait(3))
+                follow_up = pool.submit(send)
+                self.assertTrue(sender_started.wait(3))
+                with self.assertRaises(TimeoutError):
+                    follow_up.result(timeout=0.2)
+            finally:
+                release_interrupt.set()
+            self.assertTrue(stop.result(timeout=5))
+            self.assertEqual(follow_up.result(timeout=5), "sent")
+
+        self.assertIsNot(broker.chat("box"), engine)
+        self.assertTrue(self.until(
+            lambda: {"t": "live", "phase": "delta", "text": "you said hello after stop"} in got), got)
+
+    def test_stop_closes_an_engine_that_acknowledges_but_stays_blocked(self):
+        from unittest.mock import patch
+
+        got, ask = self.stopped()
+        engine = broker.chat("box")
+        with patch.object(engine, "request", return_value={"subtype": "success"}), \
+                patch.object(broker, "INTERRUPT_SETTLE", 0.01):
+            self.assertTrue(broker.stop("box"))
+            self.assertTrue(self.until(lambda: not engine.alive()))
+        self.assertTrue(self.until(lambda: {"t": "ask_done", "id": ask["id"]} in got))
+        self.assertEqual(broker.mode("box"), "chat")
+
+
 class Autocompact(Case):
     def test_every_agent_starts_with_the_size_limit(self):
         rec = self.agent("box")
@@ -739,3 +867,49 @@ class Autocompact(Case):
         self.assertNotIn("--autocompact", broker.argv_for(rec, False, engine="chat"))
         rec = registry.update(rec["id"], autocompact=True)
         self.assertIn("--autocompact", broker.argv_for(rec, False, engine="chat"))
+
+    def test_a_bigger_size_from_the_chat_switch(self):
+        """a switch in chat to go past 400k."""
+        rec = registry.update(self.agent("box")["id"], autocompact="800k")
+        argv = broker.argv_for(rec, False, engine="chat")
+        self.assertEqual(argv[argv.index("--autocompact") + 1], "800k")
+        with self.assertRaises(ValueError):
+            registry.update(rec["id"], autocompact="5m")
+
+
+class QueuedTurn(unittest.TestCase):
+    def test_a_second_message_during_a_turn_keeps_the_agent_thinking_until_its_own_result(self):
+        """9 Nov 2026: the first result set idle for the whole queued second turn."""
+        from commandcenter import chat
+        frames = []
+        stream = chat.Stream(frames.append)
+        stream.turn_started()
+        stream.turn_started()
+        stream.handle({"type": "result"})
+        self.assertEqual(stream.state, "thinking", "the second turn is still running")
+        stream.handle({"type": "result"})
+        self.assertEqual(stream.state, "idle")
+        # One result for two messages: idle after the quiet wait, never thinking for ever.
+        stream.QUIET_AFTER_RESULT = 0.05
+        stream.turn_started()
+        stream.turn_started()
+        stream.handle({"type": "result"})
+        time.sleep(0.02)
+        stream.handle({"type": "rate_limit_event"})
+        time.sleep(0.3)
+        self.assertEqual(stream.state, "idle", "a stray event only moves the wait on")
+
+
+    def test_a_reported_queued_turn_stays_working_during_a_quiet_api_wait(self):
+        from commandcenter import chat
+        from unittest.mock import patch
+
+        stream = chat.Stream(lambda frame: None)
+        stream.turn_started()
+        stream.turn_started()
+        with patch.object(stream, "_arm_quiet") as watchdog:
+            stream.handle({"type": "result", "queued_turn_count": 1})
+            watchdog.assert_not_called()
+        self.assertEqual(stream.state, "thinking")
+        stream.handle({"type": "result", "queued_turn_count": 0})
+        self.assertEqual(stream.state, "idle")

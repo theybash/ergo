@@ -1,6 +1,6 @@
 """An agent's open list: what was talked about and never done, in OPEN.md in its own folder.
 
-The owner, 22 October 2026: "sometimes there are things we talked about but never did. That should
+"sometimes there are things we talked about but never did. That should
 be there somewhere easy to pick up". The agent keeps the file; the daemon only reads it. Each list
 line is one item, with the heading above it and its line number, so a tap in the Open tab can
 quote it in the chat and the agent finds it again.

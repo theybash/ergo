@@ -16,7 +16,7 @@ import json
 import threading
 import time
 
-from . import config, logs
+from . import config, logs, storage
 
 log = logs.get(__name__)
 
@@ -42,7 +42,8 @@ def _blank():
 def stopping():
     """The daemon is shutting down. Record what follows as observation, not intent."""
     global _stopping
-    _stopping = True
+    with _lock:
+        _stopping = True
 
 
 def _load():
@@ -72,9 +73,7 @@ def _load():
 def _save():
     state = _load()
     state["written"] = time.time()
-    tmp = config.STATUS_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2))
-    tmp.replace(config.STATUS_FILE)
+    storage.write_text(config.STATUS_FILE, json.dumps(state, indent=2))
 
 
 def snapshot():
@@ -176,12 +175,12 @@ def job_finished(job_id):
             _save()
 
 
-def jobs_interrupted():
-    """Jobs that were in flight when the daemon stopped, and clear them."""
+def jobs_interrupted(*, clear=True):
+    """Jobs that were in flight when the daemon stopped."""
     with _lock:
         state = _load()
         was = dict(state["running_jobs"])
-        if was:
+        if clear and was:
             state["running_jobs"] = {}
             _save()
         return was

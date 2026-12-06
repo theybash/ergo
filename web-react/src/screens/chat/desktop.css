@@ -1,0 +1,228 @@
+.dk-wrap { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
+.dk-modes { display: flex; flex: none; gap: 18px; margin: 0 0 10px; }
+.dk-modes button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-faint);
+  font: inherit;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+.dk-modes button[aria-selected="true"] { color: var(--text); }
+.dk-wrap .bv { padding-top: 0; }
+.dk { display: flex; flex: 1 1 auto; flex-direction: column; gap: 6px; min-height: 0; }
+.dk-view { display: grid; place-items: center; min-height: 0; }
+.dk-screen {
+  position: relative;
+  width: min(100%, var(--dk-native-width, 1366px));
+  max-height: var(--dk-native-height, 900px);
+  aspect-ratio: var(--dk-native-ratio, 1366 / 900);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #171614;
+}
+.dk-screen > div { background: transparent !important; overflow: hidden !important; }
+.dk-wrap:not(:has(.dk-controlled)) { display: block; padding: 8px 0 calc(var(--composer-h, 96px) + 16px); }
+.dk:not(.dk-controlled) { gap: 8px; }
+.dk:not(.dk-controlled) .dk-view { display: block; }
+.dk:not(.dk-controlled) .dk-screen {
+  width: 100%;
+  max-height: none;
+  aspect-ratio: 1366 / 900;
+  border: 1px solid var(--border);
+  background: #000;
+}
+.dk:not(.dk-controlled) .dk-screen > div { background: #000 !important; }
+.dk-controls { flex: none; display: flex; justify-content: center; }
+.dk-watch { display: flex; flex: none; gap: 10px; align-items: center; color: var(--text-dim); font-size: 13px; }
+.dk-watch span { flex: 1; }
+.dk-watch button {
+  padding: 6px 14px;
+  border: 1px solid var(--border-hi);
+  border-radius: 10px;
+  color: var(--text);
+}
+.dk-bar {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 3px;
+  padding: 3px 5px;
+  background: #171614;
+  border: 1px solid #292622;
+  border-radius: 15px;
+  color: #ded8cf;
+}
+.dk-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 3px 10px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.dk-state i { width: 7px; height: 7px; border-radius: 50%; background: #5ad4a8; }
+.dk-bar button, .dk-phone-head button {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  color: inherit;
+  border-radius: 12px;
+}
+.dk-bar button:hover { background: rgb(255 255 255 / .06); }
+.dk-bar button[aria-pressed="true"] { background: #1e2e27; color: #5ad4a8; }
+.dk-bar .dk-key-toggle[aria-pressed="true"] { background: transparent; }
+.dk-bar .dk-phone-control, .dk-mobile-label, .dk-phone-head, .dk-reason, .dk-keyboard { display: none; }
+.dk-rail { display: none; }
+
+.dk-taking { background: #11100f; }
+.dk-taking > .rail, .dk-taking .agent-head, .dk-taking .ch-facedock { display: none; }
+.dk-controlled .dk-view { flex: 1 1 auto; }
+.dk-controlled .dk-screen { height: min(100%, var(--dk-native-height, 900px)); }
+
+.dk-full, .dk-full:fullscreen {
+  position: fixed;
+  z-index: 90;
+  inset: 0;
+  background: #11100f;
+}
+.dk-full .dk-screen { border-radius: 0; }
+.dk-full .dk-controls {
+  position: absolute;
+  z-index: 2;
+  top: 9px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+.dk-full .dk-controls-quiet { opacity: 0; }
+.dk-full .dk-bar { background: rgb(28 27 25 / .81); backdrop-filter: blur(10px); }
+
+@media (min-width: 720px) {
+  body:has(.dk-taking) .topbar { display: none; }
+  .dk-taking {
+    gap: 0;
+    padding: 0;
+    height: 100dvh;
+  }
+
+  .dk-rail {
+    display: flex;
+    flex: 0 0 clamp(154px, 19vw, 232px);
+    flex-direction: column;
+    gap: 2px;
+    padding: 17px 16px;
+    border-inline-end: 1px solid #25221e;
+  }
+  .dk-rail-name { font-family: var(--font-display); font-size: 30px; margin-bottom: 9px; color: #f1ede7; }
+  .dk-rail button { text-align: left; color: #a0978d; font-size: 14px; padding-block: 5px; }
+  .dk-rail button[aria-current="page"] { color: #5ad4a8; }
+  .dk-controlled:not(.dk-full) { padding: 13px 16px 11px; }
+  .dk-controlled .dk-screen { background: transparent; }
+  .dk-controlled:not(.dk-full) .dk-screen canvas { border-radius: 8px; }
+  .dk-state { border-inline-end: 1px solid #292622; }
+}
+
+@media (max-width: 719px), (pointer: coarse) and (max-height: 550px) and (max-width: 960px) {
+  body:has(.dk-taking) .topbar, body:has(.dk-taking) .tabbar { display: none; }
+  .dk-taking {
+    position: fixed;
+    z-index: 51;
+    inset: 0;
+    overflow: hidden;
+  }
+  .dk-taking .dk-rail { display: none; }
+  .dk-taking .agent-main, .dk-taking #panel-web {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-height: 0;
+    height: 100%;
+  }
+  .dk-controlled {
+    height: var(--dk-viewport, 100dvh);
+    flex: none;
+    padding: env(safe-area-inset-top, 0px) 0 env(safe-area-inset-bottom, 0px);
+    gap: 0;
+  }
+  .dk-phone-head {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 2px;
+    min-height: 62px;
+    padding: 0 14px 0 10px;
+    color: #f1ede7;
+  }
+  .dk-phone-head span { font-family: var(--font-display); font-size: 30px; }
+  .dk-phone-head .dk-title { margin-left: auto; color: #a0978d; font: inherit; font-size: 13px; }
+  .dk-controlled .dk-screen { width: 100%; max-height: none; aspect-ratio: auto; border-radius: 0; }
+  .dk-key-open .dk-view {
+    max-height: calc(100vw / var(--dk-native-ratio, 1.52) * var(--dk-zoom));
+  }
+  .dk-controls { padding: 9px 12px 0; }
+  .dk-bar { width: min(100%, 430px); justify-content: space-between; padding: 3px 7px; }
+  .dk-bar button { width: 42px; min-height: 44px; }
+  .dk-bar .dk-phone-control { display: grid; }
+  .dk-mobile-label { display: inline; }
+  .dk-wide-label { display: none; }
+  .dk-reason {
+    display: block;
+    margin: 0;
+    min-height: 74px;
+    padding: 13px 18px 18px;
+    color: #a0978d;
+    font-size: 13px;
+    line-height: 1.48;
+  }
+  .dk-keyboard { display: block; position: relative; }
+  .dk-key-input { position: absolute; bottom: 0; left: 50%; width: 1px; height: 1px; opacity: 0; padding: 0; }
+  .dk-typing { background: #11100f; padding: 5px 8px; }
+  .dk-keys { display: flex; justify-content: space-between; gap: 4px; }
+  .dk-keys button { min-height: 36px; padding-inline: 7px; border-radius: 8px; background: #1c1a18; font-size: 12px; }
+  .dk-keys button[aria-pressed="true"] { color: #5ad4a8; }
+  .dk-full { padding: 0; }
+  .dk-full .dk-phone-head { display: none; }
+  .dk-full .dk-controls { padding: 0; }
+  .dk-full .dk-bar { width: max-content; }
+  .dk-full.dk-key-open .dk-controls {
+    position: static;
+    transform: none;
+    opacity: 1;
+    padding: 9px 12px 0;
+  }
+  .dk-full.dk-key-open .dk-bar { width: min(100%, 430px); }
+}
+
+@media (max-width: 719px) and (min-height: 700px) {
+  .dk-reason { min-height: 131px; }
+}
+
+.dk-view { position: relative; overflow: hidden; }
+.dk-touch-layer { display: none; }
+.dk-zoom, .dk-map, .dk-pointer { position: absolute; }
+.dk-zoom, .dk-map { bottom: 10px; }
+.dk-zoom {
+  left: 12px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgb(36 35 34 / .74);
+  color: #fff;
+  font-size: 12px;
+}
+.dk-map { right: 0; border: 1px solid #5ad4a8; border-radius: 7px; pointer-events: none; }
+.dk-pointer {
+  width: 18px;
+  height: 24px;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 24'%3E%3Cpath d='M1.5 1.5v18.2l4.6-4.4 3 6.9 3.2-1.4-3-6.8h6.4z' fill='%23fff' stroke='%23111' stroke-width='1.6' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat;
+  filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / .55));
+  z-index: 2;
+  pointer-events: none;
+}
+.dk-fingers .dk-touch-layer { display: block; position: absolute; inset: 0; touch-action: none; }
+/* A mouse keeps its own pointer over the desktop. noVNC sets cursor: none on its canvas and draws
+   the remote cursor instead, but the video socket sends no cursor shape, so the pointer vanished
+   over the view, in take-over and out of it. Fingers keep .dk-pointer. */
+.dk:not(.dk-fingers) .dk-screen canvas { cursor: default !important; }

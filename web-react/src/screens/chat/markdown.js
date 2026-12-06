@@ -10,6 +10,10 @@
    works. */
 
 import { fileUrl } from '../../data/api'
+import { math, INLINE } from './math'
+
+/* A code span or a piece of inline maths: both are split out of a line before any other rule. */
+const SPANS = new RegExp('(`[^`]+`|' + INLINE.source.slice(1, -1) + ')')
 
 /* Whose outbox an image is read from. Set by light() for the one synchronous render it does. */
 let AGENT = ''
@@ -30,7 +34,7 @@ export function safeHref(url) {
    inside a backtick is literal and must not be read as bold or as a link. Everything between the
    code spans then gets links, bold and italic, in that order. */
 function inline(s) {
-  return s.split(/(`[^`]+`)/).map(function (part) {
+  return s.split(SPANS).map(function (part) {
     let seg = part
     // The tags built below are set aside until bold and italic have run, then put back. The
     // underscore in target="_blank" paired with one in a file name like JPEG_2026..., and a
@@ -40,6 +44,9 @@ function inline(s) {
     if (seg.length > 1 && seg[0] === '`' && seg[seg.length - 1] === '`') {
       return '<code>' + seg.slice(1, -1) + '</code>'
     }
+    if (/^\\\(.+\\\)$/.test(seg)) { return math(seg.slice(2, -2), false) }
+    if (/^\$\$[^$]+\$\$$/.test(seg)) { return math(seg.slice(2, -2), false) }
+    if (seg.length > 2 && seg[0] === '$' && seg[seg.length - 1] === '$' && INLINE.test(seg)) { return math(seg.slice(1, -1), false) }
     // An image is a file in the agent's own outbox, named bare or by its path there. Nothing
     // else loads: a web address in an image would tell its owner that the owner read the message.
     seg = seg.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, function (all, alt, url) {
@@ -57,6 +64,11 @@ function inline(s) {
       const box = m[1] && AGENT.indexOf(m[1] + '-') === 0 ? m[1] : AGENT
       // The chat loads a small copy; the link, which the zoom view opens, is the whole file.
       const src = fileUrl(box, m[2].replace(/&amp;/g, '&'))
+      // A video is played, not drawn as a broken picture.
+      if (/\.(mp4|webm|mov|m4v)$/i.test(m[2])) {
+        return keep('<span class="md-video"><video src="' + src + '" controls playsinline preload="metadata" aria-label="' + alt + '"></video>'
+          + '<a class="md-video-dl" href="' + src + '" download="' + m[2] + '">Download ' + (alt || m[2]) + '</a></span>')
+      }
       return keep('<a class="md-img" href="' + src + '" target="_blank" rel="noopener noreferrer">'
         + '<img src="' + src + '?thumb=1" alt="' + alt + '" loading="lazy"></a>')
     })
@@ -112,6 +124,30 @@ export function light(text, agent) {
       // A copy button on every code block. The chat's log handles the click; see Log.jsx.
       out.push('<div class="codeblock"><button type="button" class="code-copy" aria-label="Copy code">Copy</button><pre>' + body.join('\n') + '</pre></div>')
       continue
+    }
+
+    // A block of maths: $$ or \[ at the start of a line, closed on the same line or a later
+    // one. Unclosed, it is not maths, and the line is read as text.
+    const open = line.match(/^\s*(\$\$|\\\[)(.*)$/)
+    if (open) {
+      const close = open[1] === '$$' ? '$$' : '\\]'
+      const body = []
+      let j = i
+      let rest = open[2]
+      let done = false
+      while (j < lines.length) {
+        const k = rest.indexOf(close)
+        if (k >= 0) { body.push(rest.slice(0, k)); done = true; break }
+        body.push(rest)
+        j++
+        rest = lines[j]
+      }
+      if (done && body.join('').trim()) {
+        flush()
+        out.push(math(body.join('\n').trim(), true))
+        i = j + 1
+        continue
+      }
     }
 
     if (RULE.test(line)) { flush(); out.push('<hr>'); i++; continue }

@@ -1,14 +1,14 @@
 /* Config. Calm mode first, so it is one tap away on a hard day. What the fleet has used, then the settings of every agent, then what the front desk has to
    tell, then his prompt, then the prompt an agent reads when he asks for a task plan, then the CLAUDE.md files every agent reads, then who
    sounds like what on a call, then how the chat's microphone dictates, then the agents' saved
-   logins, then the outside agents, then which WhatsApp chats the agents read, then what it is wired into, then how the
-   machine is. Fourteen sections, in that order.
+   logins, then the outside agents, then which WhatsApp chats the agents read, then what it is wired into, then what the
+   phone saw (Phone diagnosis, folded), then how the machine is.
 
    Integrations and Health are the same bodies their own screens draw, so ?screen=integrations
    and ?screen=health still open and show the same thing. This screen owns one useFleet() and
    hands it to both the agent rows and the Health body, so the page opens one event stream. */
 
-import { useState } from 'react'
+import { Suspense, useState } from 'react'
 import useFleet from '../../data/useFleet'
 import IntegrationsBody from '../integrations/IntegrationsBody'
 import HealthBody from '../health/HealthBody'
@@ -24,14 +24,20 @@ import Instructions from './Instructions'
 import DictationEngine from './DictationEngine'
 import Logins from './Logins'
 import CallSetup from './CallSetup'
+import FocusRow from './FocusRow'
+import { useDaemonThreadSignals } from '../chat/threadSignals'
 import VoiceRows from './VoiceRows'
 import WhatsApp from './WhatsApp'
 import OutsideAgents from './OutsideAgents'
 import { inApp } from '../../shell/native'
 import ChimeRow from './ChimeRow'
+import lazyFile from '../../shell/lazyFile'
 /* Imported here, by the component that is always drawn for this screen, so the rules cannot
    leave the bundle when a child file goes. */
 import './config.css'
+
+/* Phone diagnosis comes in its own file, the first time its heading is opened. */
+const Diagnosis = lazyFile(function () { return import('./Diagnosis') })
 
 /* The agents' voice prompt edits in the same box as the front desk's. */
 const AGENT_VOICE = {
@@ -41,9 +47,37 @@ const AGENT_VOICE = {
 
 // The shell passes onScreen to every screen. Nothing here leaves the page, so this one ignores it.
 // theme and onTheme are the shell's: the switch moved here from the top bar.
-export default function Config({ theme, onTheme }) {
+function ThreadDotsRow() {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const { settings, change } = useDaemonThreadSignals(null)
+
+  async function toggle(on) {
+    setBusy(true)
+    setError('')
+    try { await change({ on }) } catch (err) { setError(err.message) }
+    finally { setBusy(false) }
+  }
+
+  return (
+    <div className="cf-meter">
+      <div className="cf-meter-line cf-vm-line">
+        <span className="cf-meter-label" id="cf-thread-dots">Reply dots</span>
+        <label className="cf-check">
+          <input type="checkbox" aria-labelledby="cf-thread-dots" checked={!!settings?.enabled_at}
+            disabled={!settings || busy} onChange={function (event) { toggle(event.target.checked) }} />
+          On
+        </label>
+      </div>
+      {error ? <p className="cf-note" role="status">{error}</p> : null}
+    </div>
+  )
+}
+
+export default function Config({ theme, onTheme, view, taskCardSplit, onTaskLayout }) {
   const fleet = useFleet({ health: true })
   const [inboxOpen, setInboxOpen] = useState(false)
+  const [diagnosisOpen, setDiagnosisOpen] = useState(false)
   const waitingCount = fleet.inbox ? fleet.inbox.untold || 0 : 0
 
   return (
@@ -66,6 +100,11 @@ export default function Config({ theme, onTheme }) {
         </div>
       </section>
 
+      <section className="cf-section" aria-labelledby="cf-chat-options-h">
+        <h2 className="cf-head" id="cf-chat-options-h">Chat</h2>
+        <ThreadDotsRow />
+      </section>
+
       <section className="cf-section" aria-labelledby="cf-calm-section-h" id="cf-calm">
         <h2 className="cf-head" id="cf-calm-section-h">Calm</h2>
         <CalmMode />
@@ -73,6 +112,11 @@ export default function Config({ theme, onTheme }) {
 
       <section className="cf-section" aria-labelledby="cf-usage-h">
         <UsageBody />
+      </section>
+
+      <section className="cf-section" aria-labelledby="cf-health-h">
+        <h2 className="cf-head" id="cf-health-h">Health</h2>
+        <HealthBody fleet={fleet} />
       </section>
 
       <section className="cf-section" aria-labelledby="cf-agents-h">
@@ -85,8 +129,7 @@ export default function Config({ theme, onTheme }) {
         <HiddenAgents fleet={fleet} />
       </section>
 
-      {/* Folded to its heading and a red count, opened by a tap (from user feedback:
-          "Inbox should be collapsible and scrollable. This takes space"). */}
+      {/* Folded to its heading and a red count, opened by a tap . */}
       <section className="cf-section" aria-labelledby="cf-inbox-h" id="cf-inbox">
         <h2 className="cf-head" id="cf-inbox-h">
           <button type="button" className="cf-fold" aria-expanded={inboxOpen}
@@ -110,6 +153,16 @@ export default function Config({ theme, onTheme }) {
 
       <section className="cf-section" aria-labelledby="cf-tasks-h" id="cf-tasks">
         <h2 className="cf-head" id="cf-tasks-h">Tasks</h2>
+        <div className="cf-meter">
+          <div className="cf-meter-line cf-vm-line">
+            <span className="cf-meter-label" id="cf-task-card-split">Side-by-side task card</span>
+            <label className="cf-check">
+              <input type="checkbox" checked={taskCardSplit} aria-labelledby="cf-task-card-split"
+                onChange={function (event) { onTaskLayout(event.target.checked) }} />
+              On
+            </label>
+          </div>
+        </div>
         <TasksPrompt />
       </section>
 
@@ -132,6 +185,8 @@ export default function Config({ theme, onTheme }) {
         <h2 className="cf-head" id="cf-dict-section-h">Dictation</h2>
         <DictationEngine />
       </section>
+
+      {view === 'work' || view === 'demo' ? null : <section className="cf-section" aria-labelledby="cf-focus-h"><FocusRow /></section>}
 
       {inApp() ? (
         <section className="cf-section" aria-labelledby="cf-calls-h">
@@ -160,10 +215,19 @@ export default function Config({ theme, onTheme }) {
         <IntegrationsBody />
       </section>
 
-      <section className="cf-section" aria-labelledby="cf-health-h">
-        <h2 className="cf-head" id="cf-health-h">Health</h2>
-        <HealthBody fleet={fleet} />
-      </section>
+      {/* What the phone saw on each return and call, folded until opened. Personal only, so
+          the work and demo views leave it out. */}
+      {view === 'work' || view === 'demo' ? null : (
+        <section className="cf-section" aria-labelledby="cf-diagnosis-h" id="cf-diagnosis">
+          <h2 className="cf-head" id="cf-diagnosis-h">
+            <button type="button" className="cf-fold" aria-expanded={diagnosisOpen}
+              onClick={function () { setDiagnosisOpen(!diagnosisOpen) }}>
+              Phone diagnosis
+            </button>
+          </h2>
+          {diagnosisOpen ? <Suspense fallback={null}><Diagnosis /></Suspense> : null}
+        </section>
+      )}
     </section>
   )
 }

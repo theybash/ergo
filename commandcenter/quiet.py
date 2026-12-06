@@ -20,7 +20,7 @@ import json
 import logging
 import threading
 
-from . import clock, config
+from . import clock, config, storage
 
 log = logging.getLogger("cc.quiet")
 
@@ -76,9 +76,7 @@ def set_for(minutes, by=None):
     now = clock.now()
     with _lock:
         row = {"until": now + minutes * 60, "by": by, "since": now} if minutes else {}
-        tmp = _file().with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(row))
-        tmp.replace(_file())
+        storage.write_text(_file(), json.dumps(row))
     log.info("quiet: %s by %s", f"until {hhmm(row['until'])}" if minutes else "ended", by)
     arm()
     _changed()

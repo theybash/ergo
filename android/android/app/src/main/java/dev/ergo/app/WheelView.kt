@@ -522,8 +522,7 @@ class WheelView(
     }
 
     override fun onDetachedFromWindow() {
-        Choreographer.getInstance().removeFrameCallback(frame)
-        running = false
+        stop()
         if (Build.VERSION.SDK_INT >= 33) {
             try {
                 (backCallback as? OnBackInvokedCallback)?.let {

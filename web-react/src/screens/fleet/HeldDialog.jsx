@@ -6,6 +6,8 @@
    message held because the terminal was busy otherwise waits for a start that may never come. */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { spoken } from '../../data/spoken'
+import MicMark from '../chat/MicMark'
 import useBackClose from '../../shell/useBackClose'
 import cc from '../../data/api'
 import { ago } from './format'
@@ -16,16 +18,19 @@ export default function HeldDialog({ agent, onClose, onChanged }) {
   useBackClose(true, onClose)
   const [rows, setRows] = useState([])
   const [error, setError] = useState('')
+  const [loadError, setLoadError] = useState('')
   const [busy, setBusy] = useState(true)
+  const [changing, setChanging] = useState(false)
+  const changingRef = useRef(false)
 
   const load = useCallback(async function () {
     setBusy(true)
     try {
       const r = await cc.held(agent.id)
       setRows(r.held || [])
-      setError('')
+      setLoadError('')
     } catch (e) {
-      setError(e.message)
+      setLoadError(e.message)
     } finally {
       setBusy(false)
     }
@@ -39,31 +44,37 @@ export default function HeldDialog({ agent, onClose, onChanged }) {
     load()
   }, [load])
 
-  async function drop(id) {
-    try {
-      await cc.unhold(agent.id, id)
-      await load()
-      if (onChanged) { onChanged() }
-    } catch (e) { setError(e.message) }
-  }
-
-  async function send(id) {
+  async function change(action) {
+    if (changingRef.current) { return }
+    changingRef.current = true
+    setChanging(true)
     setError('')
     try {
-      const r = await cc.sendHeld(agent.id, id)
-      if (r.outcome === 'held') { setError('The terminal is still busy, so it is held again.') }
-      await load()
+      await action()
       if (onChanged) { onChanged() }
-    } catch (e) { setError(e.message) }
+      await load()
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      changingRef.current = false
+      setChanging(false)
+    }
   }
 
-  async function dropAll() {
+  function send(id) {
+    return change(async function () {
+      const r = await cc.sendHeld(agent.id, id)
+      if (r.outcome === 'held') {
+        setError('The terminal is still busy, so it is held again.')
+      } else if (r.outcome !== 'sent') {
+        setError('The agent could not receive the message.')
+      }
+    })
+  }
+
+  function dropAll() {
     if (!window.confirm('Delete every undelivered message for this agent?')) { return }
-    try {
-      await cc.unhold(agent.id)
-      await load()
-      if (onChanged) { onChanged() }
-    } catch (e) { setError(e.message) }
+    return change(function () { return cc.unhold(agent.id) })
   }
 
   return (
@@ -78,6 +89,7 @@ export default function HeldDialog({ agent, onClose, onChanged }) {
         tap Send.
       </p>
       {error ? <p className="fl-err">{error}</p> : null}
+      {loadError ? <p className="fl-err">{loadError}</p> : null}
       {busy ? <p className="fl-note">Reading the mailbox.</p> : null}
       {!busy && !rows.length ? <p className="fl-note">Nothing is waiting.</p> : null}
 
@@ -85,11 +97,12 @@ export default function HeldDialog({ agent, onClose, onChanged }) {
         {rows.map(function (row) {
           return (
             <li key={row.id} className="fl-held-row">
-              <span className="fl-held-text">{row.text}</span>
+              <span className="fl-held-text"><MicMark on={spoken(row.text).dictated} />{spoken(row.text).text}</span>
               <span className="needs-age">{ago(row.ts)}</span>
               <button
                 type="button"
                 className="btn sm"
+                disabled={changing}
                 onClick={function () { send(row.id) }}
                 aria-label="Send this message now"
               >
@@ -98,7 +111,8 @@ export default function HeldDialog({ agent, onClose, onChanged }) {
               <button
                 type="button"
                 className="btn sm quiet"
-                onClick={function () { drop(row.id) }}
+                disabled={changing}
+                onClick={function () { change(function () { return cc.unhold(agent.id, row.id) }) }}
                 aria-label="Delete this undelivered message"
               >
                 Delete
@@ -110,7 +124,7 @@ export default function HeldDialog({ agent, onClose, onChanged }) {
 
       <div className="fl-act">
         {rows.length > 1 ? (
-          <button type="button" className="btn danger" onClick={dropAll}>Delete them all</button>
+          <button type="button" className="btn danger" disabled={changing} onClick={dropAll}>Delete them all</button>
         ) : null}
         <button type="button" className="btn" onClick={onClose}>Done</button>
       </div>

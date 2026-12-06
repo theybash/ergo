@@ -24,8 +24,9 @@ android {
         applicationId "dev.ergo.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode((project.findProperty('versionCode') ?: '1') as int)
-        versionName "0.1.0"
+        versionCode((project.findProperty('versionCode') ?: '2') as int)
+        versionName "0.2.0"
+        buildConfigField 'boolean', 'NATIVE_CALL', 'true'
         buildConfigField 'String', 'UPDATE_URL', "\"${updateUrl}\""
         buildConfigField 'long', 'UPDATE_EVERY_MS', '60000L'
         // Only the default. The address in use is the saved one (Daemon.kt).
@@ -83,11 +84,19 @@ dependencies {
     // has something to route by. The Play Services model lives on the phone, not in the APK.
     implementation "com.google.android.gms:play-services-mlkit-text-recognition:19.0.1"
     implementation "com.squareup.okhttp3:okhttp:4.12.0"
+    implementation "androidx.webkit:webkit:$androidxWebkitVersion"
+    implementation "com.google.firebase:firebase-messaging:25.1.3"
+    implementation "io.getstream:stream-webrtc-android:1.3.10"
     implementation project(':capacitor-android')
     implementation project(':capacitor-cordova-android-plugins')
 }
 
 apply from: 'capacitor.build.gradle'
+
+// An owner can supply their own Firebase project to enable push delivery.
+if (file('google-services.json').exists()) {
+    apply plugin: 'com.google.gms.google-services'
+}
 
 // The signed release APK, copied to android/out/ergo.apk.
 tasks.register('copyApk', Copy) {

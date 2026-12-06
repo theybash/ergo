@@ -1,10 +1,10 @@
-/* WhatsApp drafts in the feed (from user feedback: "build the whatsapp draft in feed").
+/* WhatsApp drafts in the feed .
    Drawn as feed posts, like the email cards: the agent's face and name, the reply quoted under
    the chat it is for, and Send. The same routes as the chat's and Config's cards, so a draft
    sent here is gone there too. Only his tap sends, and only while sending is on in Config. */
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { whatsappDrafts, sendWhatsappDraft, discardWhatsappDraft } from '../../data/api'
+import { whatsappDrafts, sendWhatsappDraftAsking, discardWhatsappDraft } from '../../data/api'
 import { onWhatsapp } from '../../data/fleetStore'
 import { DraftFile } from '../config/WhatsApp'
 import { faceColour, ago } from './Post'
@@ -47,7 +47,7 @@ function WaCard({ d, sending, onDone }) {
   async function act(send) {
     setBusy(true); setError('')
     try {
-      if (send) { await sendWhatsappDraft(d.id, text) } else { await discardWhatsappDraft(d.id) }
+      if (send) { await sendWhatsappDraftAsking(d.id, text) } else { await discardWhatsappDraft(d.id) }
       onDone()
     } catch (e) {
       setError(e.message || 'That did not work.')

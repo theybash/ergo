@@ -9,7 +9,7 @@ from commandcenter import openlist
 
 class OpenList(unittest.TestCase):
     def test_each_list_line_is_an_item_with_its_heading_and_line(self):
-        """The owner, 22 October 2026: things talked about and never done, easy to pick up."""
+        """things talked about and never done, easy to pick up."""
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(openlist.listing({"cwd": d})["exists"], False)
             Path(d, "OPEN.md").write_text(

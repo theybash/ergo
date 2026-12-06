@@ -1,15 +1,14 @@
 """Which frontend the console serves, and how it serves it.
 
-Two frontends now live in the repository: the old web/ folder and a React build under
-web-react/dist. PLATFORM_WEB chooses between them at startup, so these tests run a real server on
-a throwaway port and ask it for files, because the interesting behaviour is in the headers and a
-test that called the function directly would not see them.
+The daemon defaults to the React build when it is present. These tests run a real server
+on a throwaway port to check the frontend selection and file headers.
 """
 
 import gzip
 import http.client
 import threading
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 from commandcenter import config, server
 from tests.harness import Case
@@ -18,6 +17,7 @@ from tests.harness import Case
 class Static(Case):
     def setUp(self):
         super().setUp()
+        config.WEB = config.web_dir("web")
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         httpd.daemon_threads = True
         # The poll interval is the shutdown cost, not the request cost: shutdown() waits for the
@@ -47,7 +47,7 @@ class Static(Case):
 
     def dist(self):
         """A folder shaped like a Vite build, and the console pointed at it."""
-        root = self.dir / "dist"
+        root = self.dir / "web-react" / "dist"
         (root / "assets").mkdir(parents=True, exist_ok=True)
         (root / "index.html").write_text("<!doctype html><title>React console</title>")
         (root / "assets" / "x-abc.js").write_text("export const hello = 1;\n" * 400)
@@ -61,18 +61,25 @@ class Static(Case):
 
     # -- the switch -------------------------------------------------------------
 
-    def test_the_variable_is_the_only_thing_that_chooses(self):
-        self.assertEqual(config.web_dir(""), config.ROOT / "web")
-        self.assertEqual(config.web_dir("web-react/dist"), config.ROOT / "web-react" / "dist")
-        self.assertEqual(config.web_dir("/tmp/build"), config.web_dir("/tmp/build"))
-        self.assertTrue(config.web_dir("/tmp/build").is_absolute())
+    def test_the_default_and_service_override_serve_the_same_react_build(self):
+        with patch.object(config, "ROOT", self.dir):
+            self.assertEqual(config.web_dir(""), self.dir / "web")
+            react = self.dist()
+            for setting in ("", "web-react/dist", str(react)):
+                with self.subTest(setting=setting):
+                    config.WEB = config.web_dir(setting)
+                    self.assertEqual(config.WEB, react)
+                    self.assertEqual(self.get("/")[2], (react / "index.html").read_bytes())
+                    self.assertEqual(self.get("/assets/x-abc.js")[0], 200)
+            self.assertEqual(config.web_dir("web"), self.dir / "web")
 
-    def test_the_default_frontend_is_the_old_console(self):
+    def test_an_explicit_legacy_frontend_serves_the_old_console(self):
         code, head, body = self.get("/")
         self.assertEqual(code, 200)
         self.assertIn(b"Command center", body)
         self.assertIn(b"/app.js", body, "the old index still names its own script")
         self.assertTrue(head["content-type"].startswith("text/html"))
+        self.assertEqual(head["x-frame-options"], "SAMEORIGIN")
 
     def test_the_old_console_still_serves_its_own_files(self):
         self.assertEqual(self.get("/app.css")[0], 200)

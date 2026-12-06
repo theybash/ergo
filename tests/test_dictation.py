@@ -1,6 +1,7 @@
 """Dictation: the engine setting, and the short lived keys a browser dictates with."""
 
 import json
+from unittest.mock import patch
 
 from commandcenter import config, dictation
 from tests import test_voice
@@ -67,3 +68,12 @@ class Dictation(test_voice.Routes):
         code, got = self.hit("POST", "/api/dictate/session", {"engine": "openai"})
         self.assertEqual(code, 503)
         self.assertIn("OpenAI", got["error"])
+
+    def test_transport_errors_never_show_the_api_key(self):
+        key = "fixture-transcription-key"
+        config.OPENAI_KEY = key
+        dictation._post = self.real_post
+        with patch.object(dictation.urllib.request, "urlopen", side_effect=ValueError(key)):
+            code, got = self.hit("POST", "/api/dictate/session", {"engine": "openai"})
+        self.assertEqual(code, 502)
+        self.assertNotIn(key, json.dumps(got))

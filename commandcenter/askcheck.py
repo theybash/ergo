@@ -100,7 +100,9 @@ def his_list(agent_id, side):
                              "kind": "owed to him" if t["state"] == "owed" else "his task"})
     now = clock.now()
     for a in phone._alarms().values():
-        if not a.get("stopped") and float(a.get("due") or 0) > now:
+        if a.get("stopped") or a.get("cancelled") or a.get("booked"):
+            continue
+        if float(a.get("due") or 0) > now and phone.alarm_side(a) == side:
             rows.append({"kind": "alarm", "title": a.get("label") or a.get("title") or ""})
     for j in cron.all():
         if j.get("agent") == agent_id and j.get("once") and j.get("enabled", True):
@@ -130,9 +132,18 @@ def _key(line):
     return hashlib.sha1(re.sub(r"\W+", " ", line.lower()).strip().encode()).hexdigest()[:16]
 
 
-def turn_done(agent_id, text, source="chat", job=None):
+# A turn that answered a call is a relay between agents, not the agent speaking to the owner.
+# Ada's replies to Researcher's Teams calls quote Sam and Example City word for word, and Jev read each
+# quoted request as an ask on no list: "Ada: answer Sam" tasks, nagging him (# 2026: "Bro check teams and stop spamming randomly"). The agent on the other end of the call
+# still has its own turns checked, so a real ask is not lost.
+CORD_MARKS = ("over a cord]", ", the agent you called.")
+
+
+def turn_done(agent_id, text, source="chat", job=None, prompt=None):
     """A turn ended. Checked in the background, so the turn's end is not held up."""
     if not enabled() or not agent_id or len((text or "").strip()) < MIN_CHARS:
+        return
+    if prompt and any(mark in prompt for mark in CORD_MARKS):
         return
     if job and job.get("reason") == REASON:
         return
@@ -156,15 +167,15 @@ def check(agent_id, text, source="chat"):
         answers = (got or {}).get("answers") or {}
         scored = [(line, float((answers.get(f"l{n}") or {}).get("noul") or 0))
                   for n, line in enumerate(lines)]
+        job = None
         with _lock:
             seen = _seen.setdefault(agent_id, set())
             flagged = [(line, p) for line, p in scored if p > FLAG and _key(line) not in seen]
-            seen.update(_key(line) for line, _ in flagged)
-        job = None
-        if flagged:
-            task = FIX_TASK.format(lines="\n".join(f"- {line}" for line, _ in flagged))
-            job = cron.add(agent_id, task, in_minutes=1, kind="fresh", reason=REASON, quiet=True,
-                           timeout=900)["id"]
+            if flagged:
+                task = FIX_TASK.format(lines="\n".join(f"- {line}" for line, _ in flagged))
+                job = cron.add(agent_id, task, in_minutes=1, kind="fresh", reason=REASON, quiet=True,
+                               timeout=900)["id"]
+                seen.update(_key(line) for line, _ in flagged)
         with (_dir() / "log.jsonl").open("a") as fh:
             fh.write(json.dumps({"at": clock.now(), "agent": agent_id, "source": source,
                                  "lines": len(lines), "top": round(max(p for _, p in scored), 2),

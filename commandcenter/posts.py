@@ -1,5 +1,4 @@
-"""The feed: what the agents post for the owner to see, drawn like a timeline (The owner, 21 October
-2026: "make like a standardized feed feature which all agents can use for different things").
+"""The feed: what the agents post for the owner to see, drawn like a timeline.
 
 A job's result used to be one quiet folded card in the agent's chat, the same card as every daemon
 message, and his eye skipped it. A post is drawn by its parts, so a brief, a pick and a draft each
@@ -8,8 +7,7 @@ look like what they are:
     text     what the agent wants him to know, in a sentence or three. Always there.
     kind     a short label after the agent's name: "HN brief", "job feed", "done"
     link     a quoted card for the source: {title, url, meta, file}. file is a .md the agent
-             wrote in its own outbox, which the app opens as a page to read (The owner, 21 October
-             2026: "Simple markdown files So agent can create my feeds")
+             wrote in its own outbox, which the app opens as a page to read
     draft    words he may send himself: {to, text, url}. The app gives it a Copy button
     card     one big headline: {headline, sub, url, label}, for a pick or a result
     media    up to four images or videos: [{url or file, kind, alt}]. A url is on the web; a file
@@ -64,7 +62,16 @@ def on_change(fn):
     _listeners.append(fn)
 
 
+def _live(post):
+    """A Q&A post carries its Q&A as it is now, so the feed draws the live card."""
+    if post.get("qa_id"):
+        from . import qa
+        post = dict(post, qa=qa.get(post["qa_id"]))
+    return post
+
+
 def _emit(post):
+    post = _live(post)
     for fn in list(_listeners):
         try:
             fn("post", {"post": post})
@@ -100,7 +107,9 @@ def _link(agent, value):
     name = str(value.get("file") or "").strip() if isinstance(value, dict) else ""
     if name and "/" not in name and "\\" not in name and name.lower().endswith(".md"):
         from . import files, registry
-        if (files.outbox(registry.get(agent)) / name).is_file():
+        path = files.outbox(registry.get(agent)) / name
+        # A link is not kept: the file route no longer serves links, so it would open as nothing.
+        if path.is_file() and not path.is_symlink():
             got = dict(got or {}, file=name)
     return got
 
@@ -183,6 +192,8 @@ def _apply(posts, ev):
         posts[ev["id"]].setdefault("state", "")
     elif ev.get("event") == "mark" and ev.get("id") in posts:
         posts[ev["id"]]["state"] = ev.get("state") or ""
+    elif ev.get("event") == "bump" and ev.get("id") in posts:
+        posts[ev["id"]]["at"] = ev["at"]
     elif ev.get("event") == "preview" and ev.get("id") in posts and posts[ev["id"]].get("link"):
         posts[ev["id"]]["link"] = dict(posts[ev["id"]]["link"], image=ev.get("image") or "")
 
@@ -193,14 +204,16 @@ def _held():
     if _state is None or _state["file"] != where:
         posts = {}
         try:
-            lines = _file().read_text(encoding="utf-8").splitlines()
+            with _file().open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(event, dict):
+                        _apply(posts, event)
         except OSError:
-            lines = []
-        for line in lines:
-            try:
-                _apply(posts, json.loads(line))
-            except ValueError:
-                continue
+            pass
         _state = {"file": where, "posts": posts}
     return _state
 
@@ -208,8 +221,7 @@ def _held():
 def _write(ev):
     st = _held()
     _file().parent.mkdir(parents=True, exist_ok=True)
-    with open(_file(), "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(ev) + "\n")
+    logs.append_row(_file(), json.dumps(ev), durable=True)
     _apply(st["posts"], ev)
     if len(st["posts"]) > KEEP:
         for old in sorted(st["posts"].values(), key=lambda p: p["at"])[:-KEEP]:
@@ -217,17 +229,19 @@ def _write(ev):
 
 
 def post(agent, text, kind=None, link=None, draft=None, card=None, media=None, job=None,
-         transcript=None):
+         transcript=None, qa=None):
     """One post from an agent. Returns it. A post from a job's fresh run carries the job's id and
     the path of the run's transcript, so a reply about the post can find what made it."""
-    from . import registry
+    from . import registry, vault
     agent = str(agent or "").strip()
-    if not registry.get(agent):
+    rec = registry.get(agent)
+    if not rec:
         raise ValueError("say which agent is posting")
     text = str(text or "").strip()[:TEXT]
     if not text:
         raise ValueError("a post needs text: what he should know, in a sentence or three")
     ev = {"event": "post", "id": uuid.uuid4().hex[:10], "at": clock.now(), "agent": agent,
+          "side": vault.side_of(rec),
           "text": text, "kind": _clip(kind, 40)}
     for name, value in (("link", _link(agent, link)),
                         ("draft", _part(draft, {"to": SHORT, "text": TEXT, "url": 0})),
@@ -244,6 +258,8 @@ def post(agent, text, kind=None, link=None, draft=None, card=None, media=None, j
         ev["job"] = str(job)
     if transcript and str(transcript).startswith(str(config.VAR)) and str(transcript).endswith(".jsonl"):
         ev["transcript"] = str(transcript)
+    if qa:
+        ev["qa_id"] = str(qa)
     with _lock:
         _write(ev)
         got = dict(_held()["posts"][ev["id"]])
@@ -269,8 +285,7 @@ def mark(post_id, state):
 
 
 def listing(count=100, days=None, before=None):
-    """The newest posts first. With days, only the posts of that many days (The owner, 29 October
-    2026: "don't load the entire feed at once... you can load three days"). With before, the days
+    """The newest posts first. With days, only the posts of that many days. With before, the days
     end there instead of now: the feed loads older days that way as he scrolls down. `next` is the
     before for the page after this one, and `more` says whether there is one."""
     with _lock:
@@ -294,7 +309,35 @@ def listing(count=100, days=None, before=None):
         page = posts[:count]
         more = len(posts) > count
         nxt = page[-1]["at"] if page else None
-    return {"posts": [dict(p) for p in page], "more": more, "next": nxt}
+    return {"posts": [_live(dict(p)) for p in page], "more": more, "next": nxt}
+
+
+def bump(post_id):
+    """The post moves back to the top of the feed: a live Q&A needs him again."""
+    with _lock:
+        if post_id not in _held()["posts"]:
+            return None
+        _write({"event": "bump", "id": post_id, "at": clock.now()})
+    got = get(post_id)
+    _emit(got)
+    return got
+
+
+def get(post_id):
+    with _lock:
+        got = _held()["posts"].get(post_id)
+    return _live(dict(got)) if got else None
+
+
+def resend(post_id):
+    """The same post again, as it is now: a live Q&A changed."""
+    got = get(post_id)
+    if got:
+        for fn in list(_listeners):
+            try:
+                fn("post", {"post": got})
+            except Exception:
+                pass
 
 
 def reset():

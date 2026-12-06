@@ -54,6 +54,20 @@ class Protocol(Case):
         self.assertIn("error", got[0])
         self.assertIn("tools", got[1]["result"])
 
+    def test_malformed_request_shapes_are_rejected_and_the_server_stays_up(self):
+        got = speak([
+            [],
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["invalid"]},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": ["list_agents"]}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "list_agents", "arguments": []}},
+            {"jsonrpc": "2.0", "id": 4, "method": "ping"},
+        ])
+        self.assertEqual([m["id"] for m in got], [None, 1, 2, 3, 4])
+        self.assertEqual([m["error"]["code"] for m in got[:-1]], [-32600, -32602, -32602, -32602])
+        self.assertEqual(got[-1]["result"], {})
+
     def test_a_line_that_is_not_json_is_survived(self):
         env = dict(os.environ, PLATFORM_ROLE="agent", PLATFORM_AGENT="box")
         out = subprocess.run([sys.executable, TOOLS],
@@ -69,8 +83,8 @@ class WhichTools(Case):
         names = [t["name"] for t in got[0]["result"]["tools"]]
         self.assertEqual(names, ["list_agents", "transfer_to", "call_agent",
                                  "list_jobs", "add_job", "remove_job", "run_job",
-                                 "call_transcript", "call_owner", "rename_me", "set_profile_picture", "set_alarm", "cancel_alarm", "float_me", "calm_mode", "quiet_for", "offer_task",
-                                 "task_plan", "task_done", "task_list", "shift_request", "feed_post", "owner_task_add", "task_nag", "owed_add", "owner_task_done", "task_move", "task_drop", "whatsapp_chats", "whatsapp_read", "reply_outside", "whatsapp_find", "whatsapp_follow", "whatsapp_draft", "email_draft", "show", "browser_open", "browser_snapshot", "browser_act",
+                                 "call_transcript", "call_owner", "rename_me", "set_profile_picture", "notify_owner", "set_alarm", "cancel_alarm", "float_me", "calm_mode", "quiet_for", "offer_task",
+                                 "task_plan", "task_done", "task_list", "shift_request", "feed_post", "qa_open", "qa_reply", "qa_update", "qa_fill", "owner_task_add", "task_nag", "owed_add", "owner_task_done", "task_move", "task_drop", "recall", "whatsapp_chats", "whatsapp_read", "reply_outside", "whatsapp_find", "whatsapp_follow", "whatsapp_draft", "email_draft", "email_drafts", "email_edit", "email_discard", "thread_open", "thread_get", "thread_use", "thread_update", "thread_close", "show", "phone_diagnosis", "browser_open", "browser_snapshot", "browser_act",
                                  "browser_screenshot", "browser_login", "browser_logins",
                                  "browser_handoff", "browser_do", "make_delegate",
                                  "list_delegates", "tell_delegate", "archive_delegate",

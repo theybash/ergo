@@ -15,7 +15,7 @@ import useBackClose from '../../shell/useBackClose'
 import Dot from '../../primitives/Dot'
 import Face from '../../primitives/Face'
 import cc from '../../data/api'
-import { askApp, inApp } from '../../shell/native'
+import { floatAgent, inApp } from '../../shell/native'
 
 export default function AgentHead({ agent, onNote, onGone, onWoke }) {
   const menu = useRef(null)
@@ -53,10 +53,7 @@ export default function AgentHead({ agent, onNote, onGone, onWoke }) {
   /* Float mode: the agent's face on the edge over every app, its chat a tap away (Android app
      only). The app says when it may not draw over other apps. */
   function float() {
-    run('Float', async function () {
-      const got = await askApp('float', { agent: agent.id, name: agent.name })
-      if (got && got.why === 'overlay') { onNote('Float needs "Display over other apps" for Ergo in Android settings.') }
-    })
+    run('Float', function () { return floatAgent(agent) })
   }
 
   function forget() {

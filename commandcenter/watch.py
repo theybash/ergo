@@ -327,10 +327,12 @@ def _loop(fd, wds, specs):
                         for job_id in list(_pending):
                             if job_id not in live:
                                 _pending.pop(job_id)
-                for job_id, paths, more in _due()[0]:
+                ready, wait = _due()
+                for job_id, paths, more in ready:
                     fire(job_id, paths, more)
+                if ready:
+                    continue
                 # Blocks until a change, a debounce ending, or a wake from sync() or stop().
-                wait = _due()[1]
                 got, _, _ = select.select([fd, _wake_r], [], [], wait)
                 if _wake_r in got:
                     os.read(_wake_r, 4096)

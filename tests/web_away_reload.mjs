@@ -28,7 +28,9 @@ away.installAwayReload()
 
 // A plain return after eleven minutes: the cover, then the reload.
 show('hidden'); pass(11 * 60 * 1000); show('visible')
-assert.equal(body.kids.length, 1, 'the Reloading cover shows')
+assert.equal(body.kids.length, 1, 'the cover shows')
+assert.ok(!body.kids[0].textContent, 'the cover has no text')
+assert.match(body.kids[0].style.cssText, /background:#0f0e0d/, 'the cover uses the stone background')
 pass(800)
 assert.equal(reloads, 1, 'a plain return reloads')
 

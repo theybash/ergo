@@ -3,3 +3,4 @@
 psutil>=5.9          # healthd.py: CPU, memory, disk and battery
 ptyprocess>=0.7      # terminal.py: each agent's terminal
 Pillow>=10.2         # files.py: small previews of pictures; without it the full picture is sent
+cryptography>=3.4    # fcm.py: signs requests for optional Firebase push

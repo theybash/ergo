@@ -36,10 +36,11 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from collections import deque
 from pathlib import Path
 
-from . import config, logs, registry
+from . import config, logs, registry, storage
 from .chat import STDERR_LINES, Stream
 from .terminal import clean_env
 
@@ -65,6 +66,52 @@ def is_codex(rec):
     return bool(rec) and rec.get("engine") == "codex"
 
 
+def check_wall(rec):
+    """A configured Git guard must point to a readable file."""
+    env, _ = settings_of(rec.get("cwd") or "")
+    policy = env.get("GIT_CONFIG_GLOBAL")
+    if policy and not os.path.isfile(policy):
+        raise PermissionError("GIT_CONFIG_GLOBAL does not name an existing file")
+
+
+GUARD = Path(__file__).resolve().parent / "codex_guard"
+SETTINGS_FILES = ("settings.json", "settings.local.json")
+
+
+def settings_of(cwd):
+    """The env block and the deny rules Claude Code would take from this folder's settings.
+
+    Claude Code applies .claude/settings.json by itself. Codex reads none of it, so before this a
+    Codex run had none of the agent's env or deny rules. The local file wins, as in Claude Code.
+    A file that is there but cannot be read is an error, never an empty env.
+    """
+    env, deny = {}, []
+    for name in SETTINGS_FILES:
+        path = Path(cwd) / ".claude" / name
+        if not path.exists():
+            continue
+        try:
+            got = json.loads(path.read_text())
+        except (OSError, ValueError) as exc:
+            raise PermissionError(f"{path} cannot be read ({exc}), so its env and deny rules "
+                                  "would not reach the Codex run")
+        env.update({str(k): str(v) for k, v in (got.get("env") or {}).items()})
+        deny += [str(r) for r in ((got.get("permissions") or {}).get("deny") or [])]
+    return env, deny
+
+
+def guard_prefixes(deny):
+    """The gh and git commands a deny list names, as prefixes: Bash(gh pr merge:*) is gh pr merge."""
+    out = []
+    for rule in deny:
+        if rule.startswith("Bash(") and rule.endswith(")"):
+            body = rule[5:-1]
+            body = body[:-2] if body.endswith(":*") else body
+            if body.split(" ", 1)[0] in ("gh", "git"):
+                out.append(body.strip())
+    return out
+
+
 def binary():
     found = shutil.which(config.CODEX_BIN)
     if found:
@@ -79,10 +126,112 @@ def binary():
 HIDDEN_ENV = ("OPENAI_API_KEY", "CODEX_API_KEY")
 
 
-def run_env(agent_id):
+def _codex_home(cwd=None, override=None):
+    home = Path(override).expanduser() if override else config.CODEX_HOME
+    if override and cwd and not home.is_absolute():
+        home = Path(cwd) / home
+    home = home.resolve()
+    if config.SANDBOX and not home.is_relative_to(config.HOUSE_ROOT):
+        raise PermissionError("the sandbox requires its own Codex home")
+    return home
+
+
+def run_env(agent_id, cwd=None):
+    """The env a Codex run gets. With the agent's folder, also its settings' env and the guard."""
     env = {k: v for k, v in clean_env().items() if k not in HIDDEN_ENV}
+    extra = {}
+    if cwd:
+        extra, deny = settings_of(cwd)
+        env.update({k: v for k, v in extra.items()
+                    if not k.startswith("CLAUDE_") and k not in HIDDEN_ENV})
+        prefixes = guard_prefixes(deny)
+        if prefixes or extra.get("GIT_CONFIG_GLOBAL"):
+            env["PATH"] = os.pathsep.join([str(GUARD), env.get("PATH", "")])
+            env["ERGO_GUARD_DENY"] = json.dumps(prefixes)
+            env["ERGO_GUARD_GITCONFIG"] = extra.get("GIT_CONFIG_GLOBAL", "")
     env["PLATFORM_AGENT_ID"] = agent_id
+    env["CODEX_HOME"] = str(_codex_home(cwd, extra.get("CODEX_HOME")))
     return env
+
+
+_trust_lock = threading.Lock()
+_project_table = re.compile(r"^\s*\[([^\n]+)\][ \t]*(?:#.*)?$", re.MULTILINE)
+_trust_setting = re.compile(
+    r"""(?m)^([ \t]*trust_level[ \t]*=[ \t]*)(?:"(?:[^"\\]|\\.)*"|'[^']*')"""
+)
+
+
+def trust_delegate(folder):
+    """Add this delegate to the Codex config without rewriting the user's other settings."""
+    extra, _ = settings_of(folder)
+    home = _codex_home(folder, extra.get("CODEX_HOME"))
+    path = (home / "config.toml").resolve()
+    target = str(Path(folder).resolve())
+    with _trust_lock:
+        try:
+            raw = path.read_text(encoding="utf-8")
+            mode = path.stat().st_mode & 0o777
+        except FileNotFoundError:
+            raw, mode = "", 0o600
+        saved = tomllib.loads(raw)
+        projects = saved.setdefault("projects", {})
+        if not isinstance(projects, dict):
+            raise ValueError("Codex projects must be a table")
+        entry = projects.get(target)
+        if isinstance(entry, dict) and entry.get("trust_level") == "trusted":
+            return
+        if entry is None:
+            header = "[projects." + json.dumps(target, ensure_ascii=False) + "]"
+            changed = raw + ("" if raw.endswith("\n") or not raw else "\n") + (
+                "\n" + header + '\ntrust_level = "trusted"\n')
+            projects[target] = {"trust_level": "trusted"}
+        elif isinstance(entry, dict):
+            changed = _change_project_trust(raw, target)
+            entry["trust_level"] = "trusted"
+        else:
+            raise ValueError("The existing Codex project entry is not a table")
+        if tomllib.loads(changed) != saved:
+            raise ValueError("The Codex project could not be trusted without changing other settings")
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        storage.write_text(path, changed, mode=mode)
+
+
+def _change_project_trust(raw, target):
+    tables = list(_project_table.finditer(raw))
+    for index, match in enumerate(tables):
+        try:
+            table = tomllib.loads(match.group().strip()).get("projects", {})
+        except tomllib.TOMLDecodeError:
+            continue
+        if target not in table:
+            continue
+        end = tables[index + 1].start() if index + 1 < len(tables) else len(raw)
+        body = raw[match.end():end]
+        body, count = _trust_setting.subn(r'\g<1>"trusted"', body, count=1)
+        if not count:
+            body = '\ntrust_level = "trusted"\n' + body
+        return raw[:match.end()] + body + raw[end:]
+    raise ValueError("The Codex project trust entry needs its own table")
+
+
+_ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
+_startup_modal = re.compile(
+    r"Welcome to Codex|Sign in with ChatGPT|Press enter to continue|Do you trust|Trust this|"
+    r"Do you want to work in this directory|Yes, continue|Update available", re.I
+)
+_prompt_footer = re.compile(
+    r"for shortcuts|context left|(?:gpt|o[134]|codex)[-a-z0-9.]+ +(?:low|medium|high|xhigh|fast)",
+    re.I,
+)
+
+
+def terminal_prompt_drawn(output):
+    """Recognize the Codex composer and footer after any startup question."""
+    text = _ansi.sub("", output.decode("utf-8", "replace"))
+    blocker = max((match.end() for match in _startup_modal.finditer(text)), default=0)
+    prompt = text.rfind("›")
+    footer = max((match.end() for match in _prompt_footer.finditer(text)), default=-1)
+    return prompt >= blocker and footer > prompt
 
 
 def sandbox_for(mode):
@@ -106,6 +255,7 @@ def common_flags(rec, approval):
     # refuses every call with "requires approval, but approval policy is never".
     env = {"PLATFORM_AGENT": rec["id"], "PLATFORM_ROLE": rec.get("role") or "agent",
            "PLATFORM_API": f"http://127.0.0.1:{config.PORT}",
+           "PLATFORM_RELOAD_FILE": str(config.VAR / "reload" / "current.json"),
            "PLATFORM_PARENT": rec.get("parent") or ""}
     table = "{" + ",".join(f"{k}={_toml(v)}" for k, v in env.items()) + "}"
     flags += ["-c", f"mcp_servers.platform.command={_toml(sys.executable or 'python3')}",
@@ -586,6 +736,7 @@ class CodexEngine:
         # by the old reader.
         self._active = False
         self._queue = []
+        self._last_text = ""
         self._lock = threading.RLock()
 
     def _thread(self, tid):
@@ -632,9 +783,9 @@ class CodexEngine:
         A Codex turn cannot take a second message while it runs, so the next one waits and goes
         in as the next turn, the same order Claude would read them in.
         """
-        if not self.alive():
-            return False
         with self._lock:
+            if not self.alive():
+                return False
             if self.running() or self._queue:
                 self._queue.append(text)
                 self.last_input = time.time()
@@ -653,9 +804,10 @@ class CodexEngine:
         rec = registry.get(self.agent_id)
         if not rec:
             return False
+        self._last_text = text
         rec = dict(rec, permission_mode=self.permission_mode or rec.get("permission_mode"))
         argv = exec_argv(rec, self.thread)
-        env = run_env(self.agent_id)
+        env = run_env(self.agent_id, rec["cwd"])
         try:
             proc = subprocess.Popen(argv, cwd=rec["cwd"], env=env, bufsize=0,
                                     start_new_session=True, stdin=subprocess.PIPE,
@@ -693,6 +845,24 @@ class CodexEngine:
             pass
         with self._lock:
             failed_early = bool(status) and not self.stream.turn_seen
+            if failed_early and self.thread and self.alive() and self._lost_thread():
+                # The saved conversation is gone from disk (30 Nov 2026: Crow's thread had no
+                # rollout, so every turn died at once and its chat showed nothing). Forget it and
+                # give the same message to a fresh conversation, once.
+                lost, self.thread = self.thread, None
+                log.warning("%s: Codex lost thread %s; starting a fresh one", self.agent_id, lost)
+                try:
+                    registry.update(self.agent_id, codex_thread=None)
+                except Exception:
+                    log.exception("%s: could not forget the lost Codex thread", self.agent_id)
+                self.stream.emit({"t": "note", "text": "Codex lost the old conversation, so this "
+                                                       "message starts a fresh one."})
+                self.stderr.clear()
+                self._active = False
+                if self._run(self._last_text):
+                    return
+                self.stream.finish()
+                return
             if (self.stream.turn_open or failed_early) and self.alive():
                 # The process ended without turn.completed: a crash, a bad flag or an interrupt.
                 self.stream.emit({"t": "note", "text": (f"Codex stopped ({status}). "
@@ -706,6 +876,16 @@ class CodexEngine:
                 self.stream.set_state("thinking")
                 if not self._run(nxt):
                     self.stream.set_state("idle")
+
+    def _lost_thread(self):
+        # stderr is read by its own thread, so give it a moment to catch up with the exit.
+        deadline = time.time() + 1.0
+        while True:
+            if "no rollout found for thread id" in self.stderr_tail():
+                return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(0.05)
 
     def _read_err(self, proc):
         for raw in iter(proc.stderr.readline, b""):
@@ -762,16 +942,17 @@ class CodexEngine:
 
     def terminate(self, force=False):
         """Close the chat. A turn in flight is stopped. Returns whether it is gone."""
-        if self.exited_at is not None:
-            return True
         with self._lock:
+            if self.exited_at is not None:
+                return True
+            if not self._kill(force=force):
+                return False
             self._queue = []
-        gone = self._kill(force=force)
-        self.exited_at = time.time()
-        self.exit_status = self.proc.returncode if self.proc else None
+            self.exited_at = time.time()
+            self.exit_status = self.proc.returncode if self.proc else None
         if self.on_exit:
             try:
                 self.on_exit(self)
             except Exception:
                 log.exception("%s: the Codex engine exit handler raised", self.agent_id)
-        return gone
+        return True

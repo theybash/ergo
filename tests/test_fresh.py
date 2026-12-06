@@ -5,6 +5,7 @@ writes down what it was given, so a test can check the command line, the folder 
 """
 
 import json
+import io
 import os
 import stat
 import time
@@ -22,6 +23,15 @@ with open(os.environ["FAKE_SAW"], "w") as fh:
 mode = os.environ.get("FAKE_MODE", "ok")
 if mode == "hang":
     time.sleep(60)
+if mode == "orphan":
+    import signal, subprocess
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    with open(os.environ["FAKE_SAW"] + ".child", "w") as fh:
+        fh.write(str(child.pid))
+    time.sleep(60)
 if mode == "crash":
     sys.stderr.write("boom: no credentials\n")
     sys.exit(3)
@@ -32,6 +42,14 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
                   "usage": {"input_tokens": 12, "cache_creation_input_tokens": 3000,
                             "cache_read_input_tokens": 9000, "output_tokens": 80}}), flush=True)
 '''
+
+
+def _alive(pid):
+    """Running, not a zombie waiting for its reaper."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
 
 
 class Runner(Case):
@@ -51,6 +69,33 @@ class Runner(Case):
 
     def job(self, **kw):
         return cron.add("box", "read the site", at="07:00", **kw)
+
+    def test_fresh_runs_use_the_configured_context_threshold_without_resuming(self):
+        with mock.patch.object(config, "AUTOCOMPACT", "400k"):
+            argv = fresh.argv_for(self.rec, "opus", self.dir / "tools.json")
+            self.assertEqual(argv[argv.index("--autocompact") + 1], "400k")
+            self.assertNotIn("--resume", argv)
+            disabled = fresh.argv_for(dict(self.rec, autocompact=False), "opus", self.dir / "tools.json")
+            self.assertNotIn("--autocompact", disabled)
+
+    def test_a_failed_run_releases_its_process_and_tool_config(self):
+        from commandcenter import broker
+        job = self.job()
+        path = self.dir / "tools.json"
+        path.touch()
+        proc = mock.Mock(pid=123)
+        proc.stdin = io.StringIO()
+        proc.stdout = io.StringIO('{"type":"result"}\n')
+        with (mock.patch.object(broker, "write_tools_config", return_value=path),
+              mock.patch.object(fresh.subprocess, "Popen", return_value=proc),
+              mock.patch.object(fresh, "_take_result", side_effect=RuntimeError("read failed")),
+              mock.patch.object(fresh, "_kill") as kill):
+            with self.assertRaisesRegex(RuntimeError, "read failed"):
+                fresh.run(job, "the prompt", timeout=20)
+        kill.assert_called_once_with(proc)
+        self.assertTrue(proc.stdout.closed)
+        self.assertNotIn(proc.pid, fresh.process_roots())
+        self.assertFalse(path.exists())
 
     def test_a_fresh_run_reads_the_result_and_keeps_the_stream(self):
         got = fresh.run(self.job(), "the prompt", timeout=20)
@@ -109,6 +154,17 @@ class Runner(Case):
         self.assertIsNone(got["reply"])
         self.assertIn("timed out", got["error"])
 
+    def test_a_timeout_kills_a_child_that_ignores_sigterm(self):
+        os.environ["FAKE_MODE"] = "orphan"
+        got = fresh.run(self.job(), "x", timeout=1)
+        self.assertIn("timed out", got["error"])
+        pid = int(Path(str(self.saw) + ".child").read_text())
+        self.addCleanup(lambda: os.kill(pid, 9) if _alive(pid) else None)
+        deadline = time.time() + 3
+        while _alive(pid) and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(_alive(pid), "the child outlived the timeout")
+
     def test_a_crash_says_why(self):
         os.environ["FAKE_MODE"] = "crash"
         got = fresh.run(self.job(), "x", timeout=20)
@@ -137,7 +193,7 @@ class Runner(Case):
 
 
     def test_the_whole_reply_waits_for_the_agent_and_does_not_wake_it(self):
-        """The owner, 17 Oct 2026: the agent gets what its job found, in full, at no extra wake."""
+        """the agent gets what its job found, in full, at no extra wake."""
         from commandcenter import mailbox
         fleet = self.fleet()
         fresh.run = Runner._real_run

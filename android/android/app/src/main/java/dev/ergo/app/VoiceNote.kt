@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Base64OutputStream
 import android.util.Base64
 import android.util.Log
 import android.widget.Toast
@@ -32,6 +33,7 @@ class VoiceNote(private val ctx: Context) {
     private val io = Executors.newSingleThreadExecutor()
     private var recorder: MediaRecorder? = null
     private var file: File? = null
+    private var review = 0
 
     /* The loudest the voice has been in this recording, and how loud it is now, both 0 to 1,
        sampled every 100 ms. A note that never rose above SILENT is not sent: silence would only
@@ -70,18 +72,17 @@ class VoiceNote(private val ctx: Context) {
             return false
         }
         val out = File(ctx.cacheDir, "voice-note-${System.currentTimeMillis()}.m4a")
-        val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(ctx) else @Suppress("DEPRECATION") MediaRecorder()
+        val r = try { recorder(ctx, out) } catch (_: Exception) {
+            toast("The microphone is busy or not allowed right now.")
+            return false
+        }
         return try {
-            r.setAudioSource(MediaRecorder.AudioSource.MIC)
-            r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            r.setAudioEncodingBitRate(64_000)
-            r.setAudioSamplingRate(44_100)
             r.setMaxDuration(MAX_MS)
-            r.setOutputFile(out.absolutePath)
-            r.setOnInfoListener { _, what, _ ->
-                // Two minutes is the most: the note sends itself.
-                if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) main.post { finish() }
+            r.setOnInfoListener { source, what, _ ->
+                // Two minutes is the most: the note opens its review card.
+                if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) {
+                    main.post { if (recorder === source) finish() }
+                }
             }
             r.prepare()
             r.start()
@@ -138,7 +139,8 @@ class VoiceNote(private val ctx: Context) {
         // and the owner then sends, edits or cancels.
         val a = anchor
         card.writing(a?.x ?: 0, a?.y ?: 0, a?.let { it.x < ctx.resources.displayMetrics.widthPixels / 2 } ?: true)
-        card.onSend = { words -> sendWords(words) }
+        val thisReview = ++review
+        card.onSend = { words -> sendWords(words, thisReview) }
         io.execute {
             val answer = try {
                 writeDown(f)
@@ -149,6 +151,7 @@ class VoiceNote(private val ctx: Context) {
                 f.delete()
             }
             main.post {
+                if (review != thisReview) return@post
                 if (answer.text != null) card.words(answer.text) else card.error(answer.error ?: "That did not work")
             }
         }
@@ -160,12 +163,19 @@ class VoiceNote(private val ctx: Context) {
     /* The check card; the overlay closes it on every way the bubble goes. */
     val card = NoteCard(ctx)
 
+    fun destroy() {
+        review++
+        cancel()
+        card.close()
+        io.shutdown()
+    }
+
     private class Answer(val text: String?, val error: String?)
 
-    private fun sendWords(words: String) {
+    private fun sendWords(words: String, thisReview: Int) {
         io.execute {
             val said = try {
-                post(Daemon.note + "/send", JSONObject().put("agent", "personal-assistant").put("text", words))
+                post(Daemon.note + "/send", JSONObject().put("text", words))
             } catch (e: Throwable) {
                 Log.i(TAG, "the note did not send: $e")
                 Answer(null, "Voice note is not switched on yet")
@@ -173,8 +183,8 @@ class VoiceNote(private val ctx: Context) {
             main.post {
                 if (said.text != null) {
                     toast(said.text)
-                    card.close()
-                } else card.error(said.error ?: "That did not send")
+                    if (review == thisReview) card.close()
+                } else if (review == thisReview) card.error(said.error ?: "That did not send")
             }
         }
     }
@@ -203,13 +213,11 @@ class VoiceNote(private val ctx: Context) {
 
     /* The note written down, with nothing sent: its words, or the error to show. */
     private fun writeDown(f: File): Answer {
-        val body = JSONObject()
-            .put("agent", "personal-assistant")
-            .put("mime", "audio/mp4")
-            .put("audio", Base64.encodeToString(f.readBytes(), Base64.NO_WRAP))
-            .put("send", false)
-        val a = post(Daemon.note, body, key = "text")
-        return a
+        val body = JSONObject().put("mime", "audio/mp4").put("send", false)
+        return try {
+            val text = upload(body, listOf(f)).optString("text")
+            if (text.isBlank()) Answer(null, "Nothing heard") else Answer(text, null)
+        } catch (e: WidgetHttpError) { Answer(null, e.message) }
     }
 
     /* One POST to the daemon: on ok, the answer's `key` (the words, or the line it said); on an
@@ -255,6 +263,53 @@ class VoiceNote(private val ctx: Context) {
     }
 
     companion object {
+        internal fun recorder(ctx: Context, out: File, widget: Boolean = false): MediaRecorder {
+            val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(ctx) else @Suppress("DEPRECATION") MediaRecorder()
+            try {
+                r.setAudioSource(MediaRecorder.AudioSource.MIC)
+                r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                if (widget) r.setAudioChannels(1)
+                r.setAudioEncodingBitRate(if (widget) 32_000 else 64_000)
+                r.setAudioSamplingRate(if (widget) 24_000 else 44_100)
+                r.setOutputFile(out.absolutePath)
+                return r
+            } catch (e: Exception) { r.release(); throw e }
+        }
+
+        // Stream base64 directly to the existing JSON route. A one-hour note stays off the heap.
+        internal fun upload(fields: JSONObject, files: List<File>, multiple: Boolean = false): JSONObject {
+            val head = (fields.toString().dropLast(1) + if (multiple) ",\"parts\":[" else ",\"audio\":").toByteArray()
+            val tail = (if (multiple) "]}" else "}").toByteArray()
+            val size = head.size + tail.size + files.size - 1L + files.sumOf { 2L + 4 * ((it.length() + 2) / 3) }
+            val conn = URL(Daemon.note).openConnection() as HttpURLConnection
+            try {
+                conn.connectTimeout = 6000
+                conn.readTimeout = if (multiple) 9 * 60000 else 30000
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.setFixedLengthStreamingMode(size)
+                conn.outputStream.buffered().use { out ->
+                    out.write(head)
+                    files.forEachIndexed { i, file ->
+                        if (i > 0) out.write(','.code)
+                        out.write('"'.code)
+                        Base64OutputStream(out, Base64.NO_WRAP or Base64.NO_CLOSE).use { encoded ->
+                            file.inputStream().use { it.copyTo(encoded) }
+                        }
+                        out.write('"'.code)
+                    }
+                    out.write(tail)
+                }
+                val code = conn.responseCode
+                val raw = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                val data = runCatching { JSONObject(raw) }.getOrNull()
+                if (code !in 200..299 || data?.optBoolean("ok") != true) throw WidgetHttpError(code,
+                    data?.optString("error")?.takeIf { it.isNotBlank() } ?: "Voice note is not switched on yet")
+                return data
+            } finally { conn.disconnect() }
+        }
         private const val TAG = "CCVoiceNote"
         private const val MAX_MS = 120_000
         private const val MIN_MS = 600L

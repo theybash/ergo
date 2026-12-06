@@ -12,9 +12,7 @@ word with two meanings becomes two implementations by two agents on one page.
 
 ## Run it
 
-Needs Python 3.12 and three packages: `pip install -r requirements.txt` (psutil, ptyprocess,
-Pillow). The old console needs no build step and no Node. Ergo, the React app, is built with
-Node: `cd web-react && npm install && npm run build`, then start with `PLATFORM_WEB=web-react/dist`.
+Install the Python 3.12 dependencies with pip install -r requirements.txt. For the React console, run npm ci and npm run build in web-react. The daemon uses the build when it exists and falls back to the bundled console otherwise. PLATFORM_WEB can select a different directory.
 
 ```bash
 python3 run.py                 # http://127.0.0.1:8080

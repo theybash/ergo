@@ -13,28 +13,49 @@
    and the agent goes on without the answer or stops. It skips the whole ask, because the engine
    answers an ask once. */
 
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import Receipt from '../../primitives/Receipt'
 
 export default function QuestionCard({ ask, receipt, busy, onAnswer, onFinished, onSkip }) {
   // Which blocks are answered, what is ticked in each, and what is typed in each. All keyed by
   // the question's place in the ask, because two questions may read the same.
-  const [done, setDone] = useState({})
+  const [answers, setAnswers] = useState({})
+  const posting = useRef(false)
   const [picked, setPicked] = useState({})
   const [typed, setTyped] = useState({})
+  const [error, setError] = useState('')
 
   const questions = ask.questions || []
   const head = 'ask-' + ask.id
 
-  async function answer(i, q, text) {
-    if (!text) { return }
-    const ok = await onAnswer(q.question || '', text)
-    if (!ok) { return }
-    const next = { ...done, [i]: true }
-    setDone(next)
-    // The card goes when the last of its questions is answered, and the receipt says what was
-    // chosen, not just that something was.
-    if (questions.every(function (_, k) { return next[k] })) { onFinished(text) }
+  async function answer(i, text) {
+    if (!text || busy || posting.current) { return }
+    setError('')
+    const next = { ...answers, [i]: text }
+    if (!questions.every(function (_, k) { return next[k] })) {
+      setAnswers(next)
+      return
+    }
+    // The daemon takes one answer per ask, with all choices keyed by question text.
+    const response = Object.create(null)
+    for (const [k, question] of questions.entries()) {
+      const label = question.question || ''
+      if (Object.hasOwn(response, label) && response[label] !== next[k]) {
+        setAnswers({})
+        setError('The agent repeated a question. Give each copy the same answer or tap Skip.')
+        return
+      }
+      response[label] = next[k]
+    }
+    posting.current = true
+    try {
+      if (await onAnswer(response)) {
+        setAnswers(next)
+        onFinished(questions.map(function (_, k) { return next[k] }).join(' · '))
+      }
+    } finally {
+      posting.current = false
+    }
   }
 
   function tick(i, label) {
@@ -47,25 +68,26 @@ export default function QuestionCard({ ask, receipt, busy, onAnswer, onFinished,
     })
   }
 
-  function submit(i, q) {
+  function submit(i) {
     const words = (typed[i] || '').trim()
     const chosen = picked[i] || []
-    answer(i, q, chosen.concat(words ? [words] : []).join(', '))
+    answer(i, chosen.concat(words ? [words] : []).join(', '))
   }
 
-  const open = questions.filter(function (_, i) { return !done[i] })
+  const open = questions.filter(function (_, i) { return !answers[i] })
 
   return (
     <section className={receipt ? 'ask centre done' : 'ask centre'} aria-labelledby={head}>
       <h3 id={head}>{open.length > 1 ? 'The agent is asking' : (open[0] || {}).header || 'The agent is asking'}</h3>
+      {error ? <p className="ch-hint" role="alert">{error}</p> : null}
 
       {questions.map(function (q, i) {
-        if (done[i]) { return null }
+        if (receipt || answers[i]) { return null }
         const chosen = picked[i] || []
         const field = 'q-' + ask.id + '-' + i
 
         return (
-          <div className="ch-block" key={q.question || i}>
+          <div className="ch-block" key={i}>
             <p className="ch-q">{q.question || ''}</p>
 
             <ul className="options">
@@ -79,7 +101,7 @@ export default function QuestionCard({ ask, receipt, busy, onAnswer, onFinished,
                       aria-pressed={q.multiSelect ? chosen.includes(label) : undefined}
                       disabled={busy}
                       onClick={function () {
-                        if (q.multiSelect) { tick(i, label) } else { answer(i, q, label) }
+                        if (q.multiSelect) { tick(i, label) } else { answer(i, label) }
                       }}
                     >
                       <b>{label}</b>
@@ -104,7 +126,7 @@ export default function QuestionCard({ ask, receipt, busy, onAnswer, onFinished,
               value={typed[i] || ''}
               onChange={function (e) { setTyped({ ...typed, [i]: e.target.value }) }}
               onKeyDown={function (e) {
-                if (e.key === 'Enter') { e.preventDefault(); submit(i, q) }
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); submit(i) }
               }}
             />
 
@@ -124,7 +146,7 @@ export default function QuestionCard({ ask, receipt, busy, onAnswer, onFinished,
                 type="button"
                 className="btn primary"
                 disabled={busy}
-                onClick={function () { submit(i, q) }}
+                onClick={function () { submit(i) }}
               >
                 Send
               </button>

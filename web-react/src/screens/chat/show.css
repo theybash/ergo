@@ -42,3 +42,8 @@
 .sw-word:hover { color: var(--text); }
 .sw-moves { display: flex; gap: var(--s1); padding: 0 0 6px 28px; flex-wrap: wrap; }
 .sw-none-left { font-size: 12.5px; color: var(--text-faint); margin: 0; }
+
+/* A genui element: the agent's own drawing, on the page like any agent words, no card chrome. */
+.el-genui { margin: 6px 0 10px; }
+.el-genui iframe { display: block; width: 100%; border: 0; background: transparent; color-scheme: normal; }
+.el-genui-sent { margin: 6px 0 0; font-size: 12px; color: var(--text-dim); }

@@ -19,12 +19,21 @@ import shutil
 import signal
 import subprocess
 import threading
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
 from . import clock, config, logs
 
 log = logs.get(__name__)
+_process_lock = threading.Lock()
+_process_roots = {}
+
+
+def process_roots():
+    """Process ids and agent ids for fresh runs that are alive."""
+    with _process_lock:
+        return dict(_process_roots)
 
 # The short names an agent may give in add_job, and what they mean today. A full model id is
 # accepted as it is, so a new model needs no change here.
@@ -75,15 +84,23 @@ def read_rules(rec, job):
 
 
 def argv_for(rec, model, tools_config, job=None):
+    from .terminal import side_denied
     exe = shutil.which(config.CLAUDE_BIN) or config.CLAUDE_BIN
     argv = [exe, "-p",
             "--output-format", "stream-json", "--verbose",
             "--model", model_id(model),
             "--permission-prompts", "none",
             "--no-session-persistence",
-            "--mcp-config", str(tools_config),
-            # The platform's own tools, pre-approved for the same reason as in broker.argv_for.
-            "--allowedTools", "mcp__platform", *read_rules(rec, job)]
+            "--mcp-config", str(tools_config)]
+    # The work Google connectors stay on the work side. See terminal.WORK_GOOGLE.
+    denied = side_denied(rec.get("cwd"))
+    if denied:
+        argv += ["--disallowedTools", *denied]
+    if config.autocompact_for(rec):
+        argv += ["--autocompact", config.autocompact_for(rec)]
+    # The platform's own tools, pre-approved as in broker.argv_for.
+    from . import broker
+    argv += ["--allowedTools", *broker.ALLOWED, *read_rules(rec, job)]
     if BUDGET:
         argv += ["--max-budget-usd", BUDGET]
     if rec.get("permission_mode"):
@@ -92,17 +109,40 @@ def argv_for(rec, model, tools_config, job=None):
 
 
 def _kill(proc):
-    """The run's own process group, by its pid. Never a pattern."""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+    """The run's own process group, by its pid. Never a pattern.
+
+    SIGTERM first, a short grace, then SIGKILL to the whole group. The SIGKILL goes even when
+    claude itself has gone, because a child that ignores SIGTERM must not outlive the timeout.
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        return
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+@contextmanager
+def _tools_file(rec, job, transcript):
+    from . import broker
+    path = broker.write_tools_config(rec, {"job": job["id"], "transcript": str(transcript)})
+    try:
+        yield path
+    finally:
         try:
-            os.killpg(proc.pid, sig)
-        except (ProcessLookupError, PermissionError):
-            return
-        try:
-            proc.wait(timeout=5)
-            return
-        except subprocess.TimeoutExpired:
-            continue
+            path.unlink(missing_ok=True)
+        except OSError:
+            log.exception("fresh run %s could not remove its tool config", job["id"])
 
 
 def run(job, prompt, timeout):
@@ -111,7 +151,7 @@ def run(job, prompt, timeout):
     {"reply", "model", "cost_usd", "tokens", "turns", "file", "error"}. `reply` is None when no
     result came back at all: a crash, a timeout, or a claude that would not start.
     """
-    from . import broker, registry
+    from . import registry
     from .terminal import clean_env
 
     rec = registry.get(job["agent"])
@@ -126,10 +166,9 @@ def run(job, prompt, timeout):
 
     env = clean_env()
     env["PLATFORM_AGENT_ID"] = rec["id"]
-    tools_config = broker.write_tools_config(rec, {"job": job["id"], "transcript": str(path)})
-    argv = argv_for(rec, model, tools_config, job)
     timed_out = threading.Event()
-    with open(path, "w") as stream, open(err_path, "w") as err:
+    with _tools_file(rec, job, path) as tools_config, open(path, "w") as stream, open(err_path, "w") as err:
+        argv = argv_for(rec, model, tools_config, job)
         try:
             # A process group of its own, so the timeout ends the run and everything it started,
             # and nothing of the daemon's.
@@ -139,10 +178,13 @@ def run(job, prompt, timeout):
         except OSError as exc:
             out["error"] = f"could not start claude: {exc}"
             return out
+        with _process_lock:
+            _process_roots[proc.pid] = rec["id"]
         timer = threading.Timer(timeout, lambda: (timed_out.set(), _kill(proc)))
         timer.daemon = True
-        timer.start()
+        finished = False
         try:
+            timer.start()
             proc.stdin.write(prompt)
             proc.stdin.close()
             for line in proc.stdout:
@@ -157,19 +199,28 @@ def run(job, prompt, timeout):
                     from . import quota
                     quota.seen(event)
             proc.wait()
+            finished = True
         except BrokenPipeError:
             proc.wait()
+            finished = True
         finally:
             timer.cancel()
-            proc.stdout.close()
+            try:
+                if not finished:
+                    _kill(proc)
+            finally:
+                with _process_lock:
+                    _process_roots.pop(proc.pid, None)
+                proc.stdout.close()
+                if not proc.stdin.closed:
+                    try:
+                        proc.stdin.close()
+                    except BrokenPipeError:
+                        pass
 
     try:
         if err_path.stat().st_size == 0:
             err_path.unlink()
-    except OSError:
-        pass
-    try:
-        tools_config.unlink()
     except OSError:
         pass
     if timed_out.is_set():
@@ -186,6 +237,10 @@ def run(job, prompt, timeout):
     return out
 
 
+# The api_error values that mean the API never answered: no internet, no DNS, or no reply at all.
+NO_CONNECTION = ("connection_failed", "no_response")
+
+
 def _take_result(event, out):
     usage = event.get("usage") or {}
     out["cost_usd"] = event.get("total_cost_usd")
@@ -196,6 +251,13 @@ def _take_result(event, out):
         "cache_read": usage.get("cache_read_input_tokens", 0),
         "out": usage.get("output_tokens", 0),
     }
+    if event.get("is_error") and event.get("api_error") in NO_CONNECTION:
+        # The API never answered. The result's text is claude's error, not the agent's reply, so
+        # it must not reach his chat or the agent's mailbox (13 Nov 2026: 12 runs said "API
+        # Error: Can't reach the API server" there while the internet was down).
+        out["error"] = f"no connection: {event.get('result') or event['api_error']}"
+        out["no_connection"] = True
+        return
     if event.get("is_error") and not event.get("result"):
         # A run stopped by its budget or by an API error ends in a result with no text.
         out["error"] = event.get("subtype") or "error"

@@ -76,6 +76,9 @@ const platform = {
   /* The daemon fetches this for you. Any address. It sends no cookie and no token of the
    * operator's, and it gives up after ten seconds or five megabytes. */
   fetch: (url, opts) => ask('platform.fetch', { url, ...(opts || {}) }),
+  /* An element in the chat only (genui): send the owner's tap or answer to the agent, as one line.
+   * It arrives as "[Element name] the owner: <text>". A page has nobody to reply to. */
+  reply: (text) => ask('platform.reply', { text: String(text) }),
   subscribe(name, fn) {
     const list = subs.get(name) || [];
     list.push(fn);
@@ -89,6 +92,16 @@ window.addEventListener('message', (ev) => {
   if (m.boot) {
     for (const [k, v] of Object.entries(m.tokens || {})) {
       document.documentElement.style.setProperty(k, v);
+    }
+    if (m.element) {
+      /* An element sits in the chat: no page padding, the chat's own background, and its
+       * height told to the chat so the frame fits it and never scrolls inside. */
+      document.body.style.padding = '0';
+      document.body.style.background = 'transparent';
+      document.documentElement.style.background = 'transparent';
+      const tell = () => parent.postMessage({ height: Math.ceil(document.body.scrollHeight) }, '*');
+      new ResizeObserver(tell).observe(document.body);
+      data = m.data;
     }
     start();
     return;
@@ -104,17 +117,19 @@ window.addEventListener('message', (ev) => {
 });
 
 let started = false;
+let data;
 function start() {
   if (started) return;
   started = true;
   const render = globalThis.__render;
   if (typeof render !== 'function') {
     root.innerHTML = '<div class="broke">This view did not export a render function.'
-      + '<pre>export function render(root, platform) { ... }</pre></div>';
+      + '<pre>export function render(root, platform, data) { ... }</pre></div>';
     return;
   }
   try {
-    render(root, platform);
+    /* A page is render(root, platform); an element gets its data as a third argument. */
+    render(root, platform, data);
   } catch (err) {
     /* A view that throws shows what happened rather than a blank rectangle. It is a leaf: its
      * failure is contained here and the console keeps running. */

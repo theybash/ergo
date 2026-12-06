@@ -34,6 +34,11 @@ QUEUE_LIMIT = 2048
 DEFAULT_SIZE = (32, 120)   # rows, cols
 
 
+def side_denied(cwd):
+    """Optional connector deny list for launched agents."""
+    return [tool.strip() for tool in os.environ.get("PLATFORM_DENY_TOOLS", "").split(",") if tool.strip()]
+
+
 def clean_env():
     """The environment an agent starts with: this process's, minus every Claude Code marker.
 
@@ -48,8 +53,10 @@ def clean_env():
     without this code being touched. Authentication lives in ANTHROPIC_* and in the keychain, and
     is kept.
     """
+    # CLAUDE_CODE_OAUTH_TOKEN is sign-in, not a session marker: a house signed in with
+    # `claude setup-token` has no other login, so it stays.
     return {k: v for k, v in os.environ.items()
-            if not k.startswith("CLAUDE_") and k != "CLAUDECODE"}
+            if k == "CLAUDE_CODE_OAUTH_TOKEN" or (not k.startswith("CLAUDE_") and k != "CLAUDECODE")}
 
 
 class Subscriber:
@@ -99,10 +106,12 @@ class Terminal:
         self.ring_bytes = 0
         self.subs = []
         self.lock = threading.RLock()
+        self.input_lock = threading.RLock()
 
         self.last_output = 0.0
         self.last_input = 0.0
         self.bytes_out = 0
+        self.codex_prompt_drawn = False
 
         environ = clean_env()
         # A terminal interface needs to know it is talking to a terminal that understands
@@ -194,20 +203,34 @@ class Terminal:
                 else:
                     sub.push(data)
 
+    def recent_output(self):
+        """The newest bytes, without opening another terminal subscriber."""
+        chunks = []
+        length = 0
+        with self.lock:
+            for chunk in reversed(self.ring):
+                chunks.append(chunk)
+                length += len(chunk)
+                if length >= 16384:
+                    break
+        return b"".join(reversed(chunks))[-16384:]
+
     # -- input ------------------------------------------------------------------
 
     def write(self, data):
         """Send raw bytes. This is what a keypress in the browser becomes."""
-        if not self.alive():
-            return False
-        if isinstance(data, str):
-            data = data.encode()
-        try:
-            self.proc.write(data)
-            self.last_input = time.time()
-            return True
-        except (OSError, EOFError):
-            return False
+        with self.input_lock:
+            if not self.alive():
+                return False
+            if isinstance(data, str):
+                data = data.encode()
+            try:
+                if self.proc.write(data) != len(data):
+                    return False
+                self.last_input = time.time()
+                return True
+            except (OSError, EOFError, ValueError):
+                return False
 
     def submit(self, text):
         """Type a message and send it.
@@ -217,14 +240,13 @@ class Terminal:
         message containing a newline would otherwise be submitted at the first line and the
         rest would land in an empty prompt.
         """
-        if not self.alive():
-            return False
         body = text.replace("\r\n", "\n")
-        self.write(b"\x1b[200~" + body.encode() + b"\x1b[201~")
-        # A short pause lets the interface finish redrawing the pasted block before the return
-        # key arrives. Without it a long message is occasionally submitted half-read.
-        time.sleep(0.14)
-        return self.write(b"\r")
+        with self.input_lock:
+            if not self.write(b"\x1b[200~" + body.encode() + b"\x1b[201~"):
+                return False
+            # Let the interface finish drawing the pasted text before Enter.
+            time.sleep(0.14)
+            return self.write(b"\r")
 
     def interrupt(self):
         """Halt the current task and leave the agent alive, ready for the next message.

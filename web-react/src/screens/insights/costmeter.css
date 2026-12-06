@@ -1,0 +1,19 @@
+.cost-meter { margin: 24px 0; padding: 18px; border: 1px solid var(--line, #333); border-radius: 14px; }
+.cost-meter h2 { font-size: 20px; margin: 0; }
+.cost-meter h3 { font-size: 14px; margin: 18px 0 8px; }
+.cost-meter p { font-size: 12px; line-height: 1.5; margin: 6px 0; }
+.cost-meter ul { list-style: none; padding: 0; margin: 0; }
+.cost-meter li { padding: 12px 0; border-bottom: 1px solid var(--line, #333); }
+.cost-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.cost-row > strong { overflow-wrap: anywhere; }
+.cost-row > span { flex-shrink: 0; }
+.cost-row button { color: inherit; background: transparent; border: 1px solid var(--line, #555); border-radius: 6px; padding: 6px 10px; }
+.cost-totals { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.cost-totals strong { display: block; font-size: 24px; }
+.cost-meter li > span, .cost-totals span { display: block; font-size: 11px; margin-top: 5px; }
+.cost-meter details { margin-top: 14px; }
+.cost-meter summary { cursor: pointer; font-size: 13px; }
+.cost-note { opacity: .65; }
+.cost-meter .cost-flag { color: #ef7878; }
+
+:is(#screen-house, #screen-insights) .cost-meter button.cost-action { border: 0; border-radius: 0; padding: 0; background: transparent; color: inherit; font: inherit; text-align: left; box-shadow: none; }

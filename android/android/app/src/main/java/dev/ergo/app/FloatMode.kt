@@ -35,14 +35,15 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
-import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.animation.ValueAnimator
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -62,11 +63,9 @@ import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/* Float mode: agents' faces on an edge over any app, and their chat in a window beside it
-   (The owner, 31 October 2026: "I can work while playing Minecraft").
+/* Float mode: agents' faces on an edge over any app, and their chat in a window beside it.
 
-   Floated agents share one bubble on an edge, as Messenger's chat heads (The owner, 31 October:
-   "Facebook does that. Can you copy Facebook?"). One agent shows his own face; two or more show
+   Floated agents share one bubble on an edge, as Messenger's chat heads. One agent shows his own face; two or more show
    the Ergo mark ("if there are two or more, let it be the icon be the logo"). A thin grey ring
    turns while any of them works. When a turn ends the agent goes to the top of the pile, a small
    red count shows and his chime plays, mixed over the game's sound, never ducking it. Nothing
@@ -103,7 +102,7 @@ class FloatMode(private val service: CommandService) {
 
     private var panel: Panel? = null
     /* The chat window while it is closed: kept, with its page loaded and live, so a tap on the
-       bubble opens it at once (The owner, 31 October 2026: "the chats take time to load. Can we keep
+       bubble opens it at once ("the chats take time to load. Can we keep
        em live in bg"). One page serves every floated agent; a switch only changes its address.
        It goes when float mode ends. */
     private var parked: Panel? = null
@@ -213,11 +212,33 @@ class FloatMode(private val service: CommandService) {
         fitBubble()
     }
 
+    fun destroy() {
+        hideAll()
+        main.removeCallbacksAndMessages(null)
+        io.shutdownNow()
+        sounds.release()
+    }
+
+    fun releaseParkedChat() {
+        val p = parked ?: return
+        parked = null
+        dispose(p)
+    }
+
+    fun refreshPermission() {
+        if (!active()) return
+        if (!Settings.canDrawOverlays(ctx)) {
+            hideAll()
+        } else if (bubble == null) {
+            restore()
+        }
+    }
+
     fun hideAll() {
+        stopSprings()
         closePicker()
         closePanel()
-        parked?.let { dispose(it) }
-        parked = null
+        releaseParkedChat()
         drop?.end()
         drop = null
         bubble?.let { safeRemove(it) }
@@ -397,9 +418,14 @@ class FloatMode(private val service: CommandService) {
             tp.y = s.bottom - size - (28 * dp).roundToInt()
             t.alpha = 0f
             wm.addView(t, tp)
-            t.animate().alpha(1f).setDuration(150).start()
             gp.title = "ergo float drag"
-            wm.addView(g, gp)
+            try {
+                wm.addView(g, gp)
+            } catch (e: RuntimeException) {
+                safeRemove(t)
+                throw e
+            }
+            t.animate().alpha(1f).setDuration(150).start()
         }
 
         /* The finger moved: the face follows, or jumps into the x when it is near. */
@@ -533,6 +559,12 @@ class FloatMode(private val service: CommandService) {
             speed = null
         }
 
+        override fun onDetachedFromWindow() {
+            removeCallbacks(longPress)
+            end()
+            super.onDetachedFromWindow()
+        }
+
         override fun performClick(): Boolean = super.performClick()
     }
 
@@ -540,7 +572,7 @@ class FloatMode(private val service: CommandService) {
 
     /* old null: the bubble was held, and the pick joins the pile. old an agent: its face in the
        row was held, and the pick takes its place. The same card as the assistant bar's list:
-       faces with names, four across (The owner, 31 October 2026, of a plain list of names: "Do i
+       faces with names, four across (of a plain list of names: "Do i
        need to hook u up with ui skills?"). */
     private fun openPicker(old: String?) = guard {
         closePicker()
@@ -704,7 +736,7 @@ class FloatMode(private val service: CommandService) {
 
     private fun dispose(p: Panel) {
         safeRemove(p)
-        try { p.web.destroy() } catch (_: Throwable) { }
+        try { p.destroyWeb() } catch (e: Exception) { Log.w(TAG, "float chat did not close", e) }
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ViewConstructor", "ClickableViewAccessibility")
@@ -728,7 +760,9 @@ class FloatMode(private val service: CommandService) {
         private var rowShown = false
         private val grip = Grip()
         private var wantKeys = false
+        private var keyboardGeneration = 0
         private var focusable = false
+        private var fileRequest: Long? = null
         // A while after a touch that was not typing, the game gets its focus back.
         private val release = Runnable { if (!wantKeys) focus(false) }
 
@@ -739,18 +773,36 @@ class FloatMode(private val service: CommandService) {
             web.settings.javaScriptEnabled = true
             web.settings.domStorageEnabled = true
             web.settings.mediaPlaybackRequiresUserGesture = false
-            web.addJavascriptInterface(Bridge(), "ErgoFloat")
+            ErgoWeb.restrict(web)
+            val origin = ErgoWeb.origin(Daemon.base)
+            if (origin != null && ErgoWeb.hasMessageListener) {
+                WebViewCompat.addWebMessageListener(web, "ErgoFloat", setOf(origin)) { _, message, source, mainFrame, _ ->
+                    if (mainFrame && ErgoWeb.matches(source.toString()) && panel === this@Panel) {
+                        when (message.data) {
+                            "show" -> keyboard(true)
+                            "hide" -> keyboard(false)
+                        }
+                    }
+                }
+            }
             web.webViewClient = object : WebViewClient() {
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    Log.w(TAG, "float chat renderer ended, crashed: ${detail.didCrash()}")
+                    if (panel === this@Panel) panel = null
+                    if (parked === this@Panel) parked = null
+                    dispose(this@Panel)
+                    fitBubble()
+                    return true
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
-                    view?.evaluateJavascript(WATCH_TYPING, null)
+                    if (ErgoWeb.matches(url)) view?.evaluateJavascript(WATCH_TYPING, null)
                 }
 
                 override fun shouldOverrideUrlLoading(view: WebView?, req: WebResourceRequest?): Boolean {
-                    val u = req?.url ?: return false
-                    if (Daemon.isSet && u.toString().startsWith(Daemon.base)) return false
-                    try {
-                        ctx.startActivity(Intent(Intent.ACTION_VIEW, u).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    } catch (_: Throwable) { }
+                    val request = req ?: return false
+                    if (!request.isForMainFrame || ErgoWeb.matches(request.url.toString())) return false
+                    ErgoWeb.openExternal(ctx, request.url)
                     return true
                 }
             }
@@ -758,7 +810,8 @@ class FloatMode(private val service: CommandService) {
                 // The chat's own mic: allowed when the app may record.
                 override fun onPermissionRequest(request: PermissionRequest) {
                     val mic = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                    if (mic && PermissionRequest.RESOURCE_AUDIO_CAPTURE in request.resources) {
+                    if (mic && ErgoWeb.matches(request.origin.toString()) &&
+                        PermissionRequest.RESOURCE_AUDIO_CAPTURE in request.resources) {
                         request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
                     } else request.deny()
                 }
@@ -766,23 +819,24 @@ class FloatMode(private val service: CommandService) {
                 /* A photo or file for the chat: the phone's picker, through FilePick. The faces and
                    the window step aside while it is open, since they draw over every app. */
                 override fun onShowFileChooser(view: WebView?, cb: ValueCallback<Array<android.net.Uri>>?, fp: FileChooserParams?): Boolean {
-                    if (cb == null || fp == null) return false
-                    FilePick.callback?.onReceiveValue(null)
+                    if (cb == null || fp == null || panel !== this@Panel || !ErgoWeb.matches(view?.url)) return false
                     val ask = try { fp.createIntent() } catch (_: Throwable) { null } ?: return false
                     if (fp.mode == FileChooserParams.MODE_OPEN_MULTIPLE) ask.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                    FilePick.callback = cb
-                    FilePick.asked = ask
-                    FilePick.done = { main.post { tuck(false) } }
-                    tuck(true)
-                    return try {
-                        ctx.startActivity(Intent(ctx, FilePick::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION))
-                        true
-                    } catch (e: Throwable) {
-                        Log.w(TAG, "no file picker", e)
-                        FilePick.callback = null; FilePick.asked = null; FilePick.done = null
+                    val request = FilePick.begin(ask, cb) {
+                        fileRequest = null
                         tuck(false)
-                        false
                     }
+                    fileRequest = request
+                    tuck(true)
+                    try {
+                        ctx.startActivity(Intent(ctx, FilePick::class.java)
+                            .putExtra(FilePick.EXTRA_REQUEST, request)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION))
+                    } catch (e: RuntimeException) {
+                        Log.w(TAG, "no file picker", e)
+                        FilePick.complete(request, null)
+                    }
+                    return true
                 }
             }
             shape()
@@ -795,6 +849,7 @@ class FloatMode(private val service: CommandService) {
             unread.remove(id)
             save()
             if (id == agent) { redraw(); return }
+            fileRequest?.let { FilePick.complete(it, null) }
             drop()
             agent = id
             web.evaluateJavascript("location.hash = '#/a/' + encodeURIComponent(" + JSONObject.quote(id) + ")", null)
@@ -845,10 +900,17 @@ class FloatMode(private val service: CommandService) {
         }
 
         private fun showKeys() {
-            web.requestFocus()
-            web.evaluateJavascript("window.__ergoT && window.__ergoT.focus()", null)
+            val generation = keyboardGeneration
+            // A queued show must not refocus a field the reader has already left.
             web.postDelayed({
-                ctx.getSystemService(InputMethodManager::class.java)?.showSoftInput(web, 0)
+                if (wantKeys && panel === this@Panel && hasWindowFocus() && generation == keyboardGeneration) {
+                    web.evaluateJavascript("(function(){var t=window.__ergoT;return !!(t && t.isConnected && !t.readOnly && !t.disabled && document.activeElement===t)})()") { active ->
+                        if (active == "true" && wantKeys && panel === this@Panel && hasWindowFocus() && generation == keyboardGeneration) {
+                            web.requestFocus()
+                            ctx.getSystemService(InputMethodManager::class.java)?.showSoftInput(web, 0)
+                        }
+                    }
+                }
             }, 60)
         }
 
@@ -899,12 +961,14 @@ class FloatMode(private val service: CommandService) {
 
         /* The page says a text field was tapped or left. */
         fun keyboard(on: Boolean) {
+            keyboardGeneration++
             wantKeys = on
             if (on) {
                 removeCallbacks(release)
                 focus(true)
                 if (hasWindowFocus()) showKeys()
             } else {
+                web.clearFocus()
                 ctx.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(windowToken, 0)
             }
         }
@@ -914,23 +978,30 @@ class FloatMode(private val service: CommandService) {
             keyboard(false)
         }
 
-        private inner class Bridge {
-            @JavascriptInterface
-            fun keyboard(on: Boolean) {
-                // this@Panel: a bare keyboard() here is this method, and it would only post itself again.
-                main.post { if (panel === this@Panel) this@Panel.keyboard(on) }
-            }
+        fun destroyWeb() {
+            fileRequest?.let { FilePick.complete(it, null) }
+            removeCallbacks(release)
+            keyboardGeneration++
+            wantKeys = false
+            body.removeView(web)
+            web.destroy()
         }
 
         /* The faces in a row over the chat, as Messenger lines up its chat heads: tap one to open
            its chat here, tap the open one to fold the window back into the bubble, hold one to
            put another agent in its place, drag one to the x to let it go. */
         inner class Row : View(ctx) {
-            private var held = -1
+            private var held: String? = null
             private var downX = 0f
             private var downY = 0f
             private var mode = 0     // 0 idle, 1 pending, 2 dragging
-            private val longPress = Runnable { if (mode == 1 && held >= 0) { mode = 0; openPicker(agents[held]) } }
+            private val longPress = Runnable {
+                val id = held
+                if (mode == 1 && id != null && id in agents) {
+                    mode = 0
+                    openPicker(id)
+                }
+            }
             private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFE8E3DC.toInt(); textSize = 15 * dp }
 
             private fun cx(i: Int) = px(14) + face / 2f + i * (face + gap)
@@ -956,22 +1027,24 @@ class FloatMode(private val service: CommandService) {
             override fun onTouchEvent(e: MotionEvent): Boolean {
                 when (e.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
-                        held = at(e.x)
+                        held = agents.getOrNull(at(e.x))
                         downX = e.rawX; downY = e.rawY
-                        mode = if (held >= 0) 1 else 0
+                        mode = if (held != null) 1 else 0
                         if (mode == 1) postDelayed(longPress, LONG_MS)
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        if (mode == 1 && (abs(e.rawX - downX) > slop || abs(e.rawY - downY) > slop)) {
+                        val id = held
+                        if (mode == 1 && id != null && id in agents &&
+                            (abs(e.rawX - downX) > slop || abs(e.rawY - downY) > slop)) {
                             removeCallbacks(longPress)
                             mode = 2
-                            guard { drop = Drop(agents[held]) }
+                            guard { drop = Drop(id) }
                         }
                         if (mode == 2) drop?.follow(e.rawX, e.rawY, this)
                     }
                     MotionEvent.ACTION_UP -> {
                         removeCallbacks(longPress)
-                        val id = agents.getOrNull(held)
+                        val id = held?.takeIf { it in agents }
                         if (mode == 1 && id != null) {
                             performClick()
                             if (id == agent) closePanel() else switchTo(id)
@@ -982,12 +1055,12 @@ class FloatMode(private val service: CommandService) {
                             d?.end()
                             if (d?.caught == true && id != null) remove(id)
                         }
-                        mode = 0; held = -1
+                        mode = 0; held = null
                     }
                     MotionEvent.ACTION_CANCEL -> {
                         removeCallbacks(longPress)
                         if (mode == 2) { drop?.end(); drop = null }
-                        mode = 0; held = -1
+                        mode = 0; held = null
                     }
                 }
                 return true
@@ -1112,8 +1185,8 @@ class FloatMode(private val service: CommandService) {
     /* The window was pulled past two thirds: it grows to the whole screen, and the app opens on
        the same chat ("if i expand it to cover full screen just open it in app. Have it smooth"). */
     private fun handOff(id: String) = guard {
-        val i = Intent(ctx, MainActivity::class.java)
-            .putExtra(MainActivity.EXTRA_GO, "chat:$id")
+        val i = Intent(ctx, ConsoleActivity::class.java)
+            .putExtra(ConsoleActivity.EXTRA_GO, "chat:$id")
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         ctx.startActivity(i)
         // Gone once the app is over it, so the game never shows between the two.
@@ -1238,13 +1311,13 @@ class FloatMode(private val service: CommandService) {
            the focus back. The field is kept so it can take the focus once the window may. */
         private const val WATCH_TYPING = """
             (function () {
-              if (window.__ergoFloat) return; window.__ergoFloat = 1;
-              function typing(t) { return t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable); }
-              document.addEventListener('pointerdown', function (e) { if (typing(e.target)) { window.__ergoT = e.target; ErgoFloat.keyboard(true); } }, true);
-              document.addEventListener('focusin', function (e) { if (typing(e.target)) { window.__ergoT = e.target; ErgoFloat.keyboard(true); } }, true);
+              if (window.__ergoFloat || !window.ErgoFloat) return; window.__ergoFloat = 1;
+              function typing(t) { return t && !t.readOnly && !t.disabled && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable); }
+              document.addEventListener('click', function (e) { if (typing(e.target)) { window.__ergoT = e.target; ErgoFloat.postMessage('show'); } });
+              document.addEventListener('focusin', function (e) { if (typing(e.target)) { window.__ergoT = e.target; ErgoFloat.postMessage('show'); } }, true);
               document.addEventListener('focusout', function (e) {
                 if (!typing(e.target)) return;
-                setTimeout(function () { if (!typing(document.activeElement)) ErgoFloat.keyboard(false); }, 150);
+                setTimeout(function () { if (!typing(document.activeElement)) ErgoFloat.postMessage('hide'); }, 150);
               }, true);
             })();
         """

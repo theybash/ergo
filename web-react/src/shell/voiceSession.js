@@ -50,6 +50,7 @@ import {
   voiceSmalltalk,
   inboxJudge, inboxAct,
 } from '../data/api'
+import { diagnosis } from './diagnosis'
 import { setVoiceLevel } from './level'
 import { startRecording } from './callRecorder'
 import { loadGreeting, greetingNow, greetingSoon, playGreeting, captureGreeting, gapRecorder } from './greeting'
@@ -123,6 +124,20 @@ const STARTED_WAIT = 4000
  * the judgement, so "yes but add initech" can never send the unchanged proposal. */
 const REPLY_AT = 0.8
 const CLAIM_AT = 0.8
+
+/* The router, on an agent's call only. After each finished line of his, Jev says whether the voice
+ * can answer it from the call, or whether it needs the agent itself. At or above ROUTE_AT his exact
+ * words go to the agent's chat, and its answer is handed to the voice to say. A missed route costs
+ * little: the voice can still ask the agent with ask_agent. On 179 of his real lines from past
+ * calls (9 Nov), 55 came out at 0.7 or above, nearly all work questions or requests; the lines
+ * between 0.7 and 0.8 were mostly ones the agent should have, like "can you ask if the browser is
+ * stuck".
+ *
+ * "Send it to the agent" skips Jev and goes straight through, with his lines since the last one
+ * sent, because "it" is what he said before. SEND_LINES caps how many. */
+const ROUTE_AT = 0.7
+const SEND_LINES = 3
+const SEND_IT = /\b(send|pass|give|forward|put|take)\b[^.?!]{0,24}\bto (the |my )?(agent|chat)\b/i
 const CLAIM_GRACE = 15000
 const REFEREE_WAIT = 3000
 
@@ -255,6 +270,32 @@ const ENDING_CAP_MS = 10000
 const GREETED = 'The greeting "Welcome back, sir." has already been played to him in your voice as '
   + 'the call opened. Do not greet him again and do not say welcome back. Go on from there.'
 
+/* An agent's ring is up on the phone, and the app said so ({do: "ring"}, CallWarm.kt). The door
+   for that call is asked now, while it rings, and the agent's recorded greeting is fetched, so
+   Answer finds both ready instead of waiting on a cold connection. The door only looks; it answers
+   nothing and costs nothing. Nothing touches the microphone and no audio goes anywhere until he
+   answers. A prepared door is used once, by the next fresh call within PREPARED_MS. */
+const PREPARED_MS = 60 * 1000
+let prepared = null
+
+export function prepareRing(call) {
+  if (!call) { return }
+  if (prepared && prepared.call === call) { return }
+  const door = voiceSession(call, false).catch(function () { return null })
+  prepared = { call: call, at: Date.now(), door: door }
+  door.then(function (d) {
+    const clip = d && d.caller && d.caller.clip
+    if (clip) { fetch(clip).then(function (r) { return r.blob() }).catch(function () {}) }
+  })
+}
+
+/* The door asked during the ring, or null. Taken once. */
+function takePrepared() {
+  const p = prepared
+  prepared = null
+  return p && Date.now() - p.at < PREPARED_MS ? p.door : null
+}
+
 /* `opts.agent` makes this a call the owner is placing to that agent, from its chat. No ring and no
    recorded line: the door and the offer name it "agent:<id>", and the agent greets him live. */
 export function createVoiceSession(opts) {
@@ -306,7 +347,7 @@ export function createVoiceSession(opts) {
    * another, whether he tapped Pause or the call paused itself on a wait. */
   let muted = false
   let paused = false
-  let pausing = false
+  let pausing = null
 
   /* The quiet clock. `heardAt` is when either of you last produced speech, `thinkingAt` is when
    * the backend was last handed a question, and `tools` is how many tool calls are in flight. A
@@ -451,6 +492,9 @@ export function createVoiceSession(opts) {
   const judged = new Map()
 
   function say(next) {
+    // Phone diagnosis: the call page's state as a fixed number (docs/diagnosis.md).
+    const stage = ['connecting', 'listening', 'speaking', 'thinking', 'ended', 'error', 'paused', 'waiting'].indexOf(next)
+    if (stage >= 0) { diagnosis('page_call', { stage }) }
     if (state === next) { return }
     state = next
     stateFns.forEach((fn) => fn(next))
@@ -521,6 +565,7 @@ export function createVoiceSession(opts) {
     if (who === 'you') {
       judgeReply(text, row.startedAt)
       judgeInbox(text)
+      routeLine(text)
     } else {
       judgeClaim(text)
       lastHer = text
@@ -658,7 +703,7 @@ export function createVoiceSession(opts) {
   /* True while the backend is working. A question handed over and a tool still running are both
    * silence with something happening behind it, and neither is a wait on an agent. */
   function working() {
-    if (tools > 0 || looking > 0) { return true }
+    if (tools > 0 || looking > 0 || routing) { return true }
     return !!thinkingAt && Date.now() - thinkingAt < THINKING_MAX
   }
 
@@ -800,6 +845,115 @@ export function createVoiceSession(opts) {
    * a second answer on top of the first. */
   function speakUp() {
     if (!turnOf.voice.live) { send({ type: 'response.create' }) }
+  }
+
+  /* His words to the agent itself. One question at a time; a second line while the agent works
+   * is the voice's again. */
+  let routing = null
+  let unrouted = []
+  let routeBack = ''
+
+  function agentName() {
+    return (caller && (caller.name || caller.agent)) || 'the agent'
+  }
+
+  /* "Send it to the agent", or "send that to Ada". */
+  function sendsIt(text) {
+    if (/\b(don'?t|do not|never|not)\b/i.test(text)) { return false }
+    if (SEND_IT.test(text)) { return true }
+    const name = String((caller && (caller.name || caller.agent)) || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return !!name && new RegExp('\\b(send|pass|give|forward|put|take)\\b[^.?!]{0,24}\\bto ' + name + '\\b', 'i').test(text)
+  }
+
+  /* A finished line of his on an agent's call. Not while a card waits: then his line answers the
+   * card, and the referee has it. Not while a tool runs: that may be ask_agent with the same
+   * words. */
+  function routeLine(text) {
+    if (!caller || !info || !info.session_id) { return }
+    unrouted = unrouted.concat([text]).slice(-SEND_LINES)
+    if (routing || card || tools > 0 || paused) { return }
+    const direct = sendsIt(text)
+    const asked = direct
+      ? Promise.resolve(true)
+      : voiceJudge({ kind: 'route', agent: agentName(), line: text, turns: callTurns.slice(-7, -1) })
+        .then(function (got) { return !!(got && got.to_agent && got.p >= ROUTE_AT) })
+        .catch(function () { return false })
+    asked.then(function (yes) {
+      if (!yes || routing || card || tools > 0 || !pc || paused || quit) { return }
+      const words = direct ? unrouted.join(' ') : text
+      unrouted = []
+      sendToAgent(words)
+    })
+  }
+
+  /* The voice speaks for the agent on its call, so its lines are in the first person. */
+  async function sendToAgent(words) {
+    const name = agentName()
+    routing = { step: 0 }
+    let id = null
+    try {
+      const got = await callTool('route', { text: words })
+      const r = got && got.result
+      if (r && r.ok && r.id) { id = r.id }
+    } catch { /* the voice answers as before */ }
+    /* Not sent: the agent is busy, he just proposed it, or the daemon said no. The voice was told
+       nothing, so it answers him as it would have. */
+    if (!id) { routing = null; return }
+    say('thinking')
+    instruct(`His last words went to your agent self, ${name} with the files and the work, word `
+      + 'for word, and it is answering them now. Its answer will be handed to you. Do not answer '
+      + 'them yourself, and do not call ask_agent or propose for them. If you have not spoken '
+      + 'since he finished, say only a short holding line, like "Let me look." Then wait.')
+    note('His words went to the chat.')
+    let step = 0
+    try {
+      while (!quit) {
+        const got = await callTool('route_wait', { id, step })
+        const r = got && got.result
+        if (quit) { return }
+        /* Not this module's answer: after a daemon restart the call is gone there, and the door
+           answers with a sentence. Asking again would spin. */
+        if (!r || typeof r !== 'object' || (!r.done && !r.quiet && !r.step)) {
+          answered(name, '')
+          return
+        }
+        if (r.done) {
+          answered(name, r.ok ? r.reply : '')
+          return
+        }
+        if (r.quiet) { continue }
+        step = r.step
+        progress(name, r.doing || [])
+      }
+    } catch {
+      answered(name, '')
+    } finally {
+      routing = null
+      heard()
+    }
+  }
+
+  /* One short line while the agent works: his numbers, about 8 s in, then one every 25 to 30 s.
+     Commentary, as for an agent that came back: a fact she says in her own words, between turns.
+     Never over him: a line he is saying wins, and the moment is skipped. */
+  function progress(name, doing) {
+    if (!pc || paused || turnOf.you.live || turnOf.voice.live) { return }
+    tell(doing.length
+      ? `${name}, your agent self, is still on his question: ${doing.join(', then ')}.`
+      : `${name}, your agent self, is still on his question.`)
+  }
+
+  /* The answer, said now, or as the call resumes when it came back while paused. */
+  function answered(name, reply) {
+    const words = reply
+      ? `${name}, your agent self, answered his words: ${reply}\nSay this to him now in two or `
+        + 'three plain sentences, in the first person, in its words. No lists, no file paths. '
+        + 'Then wait.'
+      : `No answer came from ${name} in time. Tell him in one short sentence that you will `
+        + 'follow up in the chat.'
+    /* A paused call, or one resuming whose channel is not open yet, says it as it starts. */
+    if (paused || !pc || !instruct(words)) { routeBack = words; return }
+    send({ type: 'response.create' })
   }
 
   /* One judgement of his line against one card. The same request is reused for the same pair,
@@ -1030,6 +1184,12 @@ export function createVoiceSession(opts) {
         /* An agent came back and she has not said so. A line in the prompt did not make her
            speak first, so she is handed the fact and asked for a turn, the way a typed line is.
            The sentence is the daemon's, from the offer answer. */
+        if (routeBack) {
+          /* The agent answered while the call was paused. */
+          instruct(routeBack)
+          routeBack = ''
+          if (!pendingReport && !briefSay) { send({ type: 'response.create' }) }
+        }
         if (pendingReport || briefSay) {
           const facts = pendingReport ? untold.slice() : []
           if (pendingReport) {
@@ -1314,14 +1474,27 @@ export function createVoiceSession(opts) {
     const t0 = Date.now()
     const timing = {}
     const micAsked = navigator.mediaDevices.getUserMedia({ audio: true }).then(
-      function (got) { timing.mic_ms = Date.now() - t0; return got },
+      function (got) {
+        timing.mic_ms = Date.now() - t0
+        if (quit) {
+          got.getTracks().forEach((track) => track.stop())
+          return null
+        }
+        mic = got
+        return got
+      },
       function () { return null })
     /* The recorded greeting, started GREETING_DELAY after the tap and only once the microphone
        is open. Opening the microphone puts the phone into call audio, and a clip already playing
        when that switch lands was cut off mid word. */
     /* The door is asked at once, beside the microphone. On a fresh call its answer says whether an
        agent rang and this is that agent's call, which decides whose line plays first. */
-    const doorAsked = voiceSession(callerId() || (target ? 'agent:' + target : null), !!resuming)
+    /* A ring answered: the door asked while it rang, when there is one. A failed early ask is
+       asked again now. */
+    const early = !resuming && !target && !callerId() ? takePrepared() : null
+    const doorAsked = early
+      ? early.then(function (d) { return d || voiceSession(null, false) })
+      : voiceSession(callerId() || (target ? 'agent:' + target : null), !!resuming)
     doorAsked.catch(() => {})
     let door = null
     if (!resuming) {
@@ -1334,7 +1507,7 @@ export function createVoiceSession(opts) {
     // A call he places to an agent never plays the front desk's "Welcome back": the agent greets him
     // itself, and both together were two greetings in a row.
     const clipUrl = !resuming && (caller ? caller.clip : target ? null : await greetingSoon(GREETING_WAIT))
-    if (clipUrl) {
+    if (clipUrl && !quit) {
       greeted = true
       greetOver = Promise.all([
         micAsked,
@@ -1356,12 +1529,11 @@ export function createVoiceSession(opts) {
     try {
       info = await doorAsked
     } catch (err) {
-      micAsked.then(function (got) { if (got) { got.getTracks().forEach((t) => t.stop()) } })
+      micAsked.then(function (got) { if (got && mic === got) { tearDown() } })
       throw err
     }
     timing.door_ms = Date.now() - t0
     if (quit) {
-      micAsked.then(function (got) { if (got) { got.getTracks().forEach((t) => t.stop()) } })
       say('ended')
       return info
     }
@@ -1372,12 +1544,12 @@ export function createVoiceSession(opts) {
     /* An older daemon sends no silence number, and the fallback stands. */
     if (Number(info.silence_minutes) > 0) { silenceMs = Number(info.silence_minutes) * 60000 }
 
-    mic = await micAsked
+    await micAsked
+    if (quit) { say('ended'); return info }
     if (!mic) {
       say('error')
       throw new Error('The microphone was refused. Allow it for this page and try again.')
     }
-    if (quit) { mic.getTracks().forEach((t) => t.stop()); mic = null; say('ended'); return info }
     /* Muted before the pause is muted after it. While the recorded greeting plays, the
        microphone is off too, so the call does not hear the front desk's own clip as him speaking. */
     if (muted || greeted) { mic.getAudioTracks().forEach(function (t) { t.enabled = false }) }
@@ -1385,7 +1557,15 @@ export function createVoiceSession(opts) {
       if (mic && !muted) { mic.getAudioTracks().forEach(function (t) { t.enabled = true }) }
     })
 
-    pc = new RTCPeerConnection()
+    function endSetup(error, sessionId) {
+      tearDown()
+      if (sessionId) { voiceEnd(sessionId, 0, quit ? quitWhy : 'error').catch(() => {}) }
+      if (quit) { say('ended'); return info }
+      say('error')
+      throw error
+    }
+
+    try { pc = new RTCPeerConnection() } catch (err) { return endSetup(err) }
 
     /* Her voice. An audio element rather than the raw track, because a track alone plays
        nowhere. */
@@ -1431,16 +1611,19 @@ export function createVoiceSession(opts) {
       if (!gone) { say('ended') }
     })
 
-    await pc.setLocalDescription(await pc.createOffer())
-    const g0 = Date.now()
-    await gathered(pc)
-    timing.gather_ms = Date.now() - g0
-    if (quit) { tearDown(); say('ended'); return info }
+    try {
+      await pc.setLocalDescription(await pc.createOffer())
+      if (quit) { return endSetup() }
+      const g0 = Date.now()
+      await gathered(pc)
+      timing.gather_ms = Date.now() - g0
+    } catch (err) {
+      return endSetup(err)
+    }
+    if (quit) { return endSetup() }
     const offer = pc.localDescription && pc.localDescription.sdp
     if (!offer) {
-      tearDown()
-      say('error')
-      throw new Error('The browser produced no connection offer.')
+      return endSetup(new Error('The browser produced no connection offer.'))
     }
 
     let answer
@@ -1455,18 +1638,11 @@ export function createVoiceSession(opts) {
           ? Array.from(delegatedAll, function ([agent, at]) { return { agent, at } })
           : null, timing, caller ? (caller.call || 'agent:' + caller.agent) : 'desk')
     } catch (err) {
-      tearDown()
-      say('error')
-      throw err
+      return endSetup(err)
     }
     /* Hung up while OpenAI was opening it. The connection is never made, and the daemon is told
        it ended, so the log has an end for every open. Nothing was spoken, so nothing is owed. */
-    if (quit) {
-      tearDown()
-      voiceEnd(answer.session_id, 0, quitWhy).catch(() => {})
-      say('ended')
-      return info
-    }
+    if (quit) { return endSetup(null, answer.session_id) }
     /* An agent's call: the daemon's sentence for an opening line already played, and the line
        itself, written down now that the call is answered. */
     if (caller) {
@@ -1488,10 +1664,14 @@ export function createVoiceSession(opts) {
     recordOn = answer.record === true
     recordSession = String(answer.session_id || '')
     /* The HTTP request started the session. Nothing is sent on the channel to start it. */
-    await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp })
-
-    ctx = new (window.AudioContext || window.webkitAudioContext)()
-    meters = [meter(ctx, mic, true)]
+    try {
+      await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp })
+      if (quit) { return endSetup(null, answer.session_id) }
+      ctx = new (window.AudioContext || window.webkitAudioContext)()
+      meters = [meter(ctx, mic, true)]
+    } catch (err) {
+      return endSetup(err, answer.session_id)
+    }
     watchLevels()
 
     opened = Date.now()
@@ -1591,6 +1771,7 @@ export function createVoiceSession(opts) {
     waiting.clear()
     forget()
     if (!pc) {
+      if (mic) { tearDown() }
       if (caller && lastSession) { voiceEndBeacon(lastSession, 0, why || 'pagehide') }
       return 0
     }
@@ -1623,7 +1804,7 @@ export function createVoiceSession(opts) {
      still breathes with him and nothing leaves the laptop. A muted microphone is not opened at
      all: mute means he is not talking to her, and a paused call must not read him anyway. */
   async function listenForWake() {
-    if (wakeWanted || wakeMic || muted || !secure()) { return }
+    if (quit || wakeWanted || wakeMic || muted || !secure()) { return }
     wakeWanted = true
     let stream
     try {
@@ -1676,7 +1857,9 @@ export function createVoiceSession(opts) {
     stopWake()
     waiting.clear()
     forget()
+    if (pausing) { await pausing }
     if (!pc) {
+      if (mic) { tearDown() }
       /* A paused agent's call has no session to close, but the call itself has to end, so the
          agent gets what was said. The seconds were charged at the pause. */
       if (caller && lastSession) { voiceEnd(lastSession, 0, why || 'hangup').catch(() => {}) }
@@ -1695,13 +1878,14 @@ export function createVoiceSession(opts) {
      stays, and the clock stops because there is no open session for it to count. The local
      microphone takes over, so talking brings the call back. */
   async function pause(why) {
-    if (!pc || paused || pausing) { return banked }
-    pausing = true
+    if (quit || !pc || paused || pausing) { return banked }
+    pausing = close(why === 'wait' ? 'wait' : 'pause')
     try {
-      banked += await close(why === 'wait' ? 'wait' : 'pause')
+      banked += await pausing
     } finally {
-      pausing = false
+      pausing = null
     }
+    if (quit) { return banked }
     paused = true
     say('paused')
     listenForWake()

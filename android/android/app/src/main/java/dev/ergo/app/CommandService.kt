@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.util.Log
 import android.content.Intent
@@ -42,6 +43,9 @@ class CommandService : Service() {
     private lateinit var notices: Notices
     lateinit var floatMode: FloatMode
         private set
+    private var focus: FocusWatch? = null
+    private var atOffice = false
+    private var workersStarted = false
 
     /* Debug builds only: adb makes the open wheel throw, to prove the phone stays free.
        adb shell am broadcast -a dev.ergo.app.TEST_FAULT --es where draw
@@ -59,14 +63,12 @@ class CommandService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        Diagnosis.init(this)
         instance = WeakReference(this)
         overlay = Overlay(this)
         floatMode = FloatMode(this)
         channels()
         notices = Notices(this)
-        notices.start()
-        // Float mode's faces come back where they were.
-        floatMode.restore()
         ContextCompat.registerReceiver(this, unlocked, IntentFilter(Intent.ACTION_USER_PRESENT),
             ContextCompat.RECEIVER_NOT_EXPORTED)
         if (BuildConfig.DEBUG) {
@@ -91,6 +93,14 @@ class CommandService : Service() {
                     else if (where == "notice") FullNotice.show(c, "Usage is past today's line", "The week's usage is 64%. Today's line is 59%. Nothing is stopped. You decide.")
                     // "float:<agent id>" floats that agent, as the bar or the chat menu would.
                     else if (where.startsWith("float:")) floatMode.add(where.removePrefix("float:"), null)
+                    // "focus" shows the focus nudge's card as a yes from the daemon would.
+                    else if (where in setOf("focus", "focus:A", "focus:B")) {
+                        val fixture = JSONObject().put("line", "You're at work, the owner.")
+                            .put("why", "Nova replied.").put("agent_id", "creator").put("agent_name", "Nova")
+                            .put("reply_preview", "The Desktop tab is ready to try…")
+                        if (':' in where) fixture.put("look", where.substringAfter(':'))
+                        (focus ?: FocusWatch(this@CommandService, atOffice).also { focus = it }).show(fixture, 4, "Instagram")
+                    }
                     else if (where == "call:on") callStarted(c)
                     else if (where == "call:off") callEnded(c)
                     else overlay.testFault(where)
@@ -112,8 +122,21 @@ class CommandService : Service() {
             }
             ACTION_SHOW -> bubbleHidden = false
         }
-        apply()
-        // Killed by Android, it is started again, and the stream with it.
+        if (!apply()) return START_NOT_STICKY
+        if (!workersStarted) {
+            workersStarted = true
+            // A parked WebView can take seconds to start after a process kill.
+            main.post {
+                if (instance.get() !== this) return@post
+                Notices.channels(applicationContext)
+                notices.start()
+                CallPush.register(this)
+                RecordingCache.prune(this)
+                floatMode.restore()
+                focusRestart()
+            }
+        }
+        // A sticky restart brings back the stream, without opening a microphone.
         return START_STICKY
     }
 
@@ -125,20 +148,50 @@ class CommandService : Service() {
         floatMode.relayout()
     }
 
-    /* Swiping the app away kills the WebView, and the call with it. */
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) floatMode.releaseParkedChat()
+    }
+
+    /* The WebView call ends when its task goes. A native call owns its own screen. */
     override fun onTaskRemoved(rootIntent: Intent?) {
-        callLive = false
-        apply()
+        if (callLive && !NativeCall.live) callEnded(this) else apply()
+    }
+
+    /* The focus nudge watches only while it is on and both of its permissions are given. */
+    fun focusRestart() {
+        focus?.stop()
+        focus = if (FocusWatch.ready(this)) FocusWatch(this, atOffice).also { it.start() } else null
+    }
+
+    fun focusOffice(inside: Boolean) {
+        atOffice = inside
+        focus?.officeChanged(inside)
     }
 
     override fun onDestroy() {
+        focus?.stop()
         notices.stop()
         try { unregisterReceiver(unlocked) } catch (_: IllegalArgumentException) { }
         testFaults?.let { unregisterReceiver(it) }
         testFaults = null
-        overlay.hide()
-        floatMode.hideAll()
-        if (instance.get() === this) instance = WeakReference(null)
+        overlay.destroy()
+        floatMode.destroy()
+        if (instance.get() === this) {
+            instance = WeakReference(null)
+            micReady = false
+            DeskCall.stop(this)
+            IncomingCall.close()
+            ringingNow = false
+            if (NativeCall.live) {
+                NativeCall.hangUp(applicationContext, "error")
+            } else {
+                NativeCall.drop()
+                if (callLive) CCNativePlugin.send(JSONObject().put("do", "hangup"))
+            }
+            releaseCall(this, serviceStopping = true)
+        }
         super.onDestroy()
     }
 
@@ -153,7 +206,7 @@ class CommandService : Service() {
 
     /* Brings the service in line with the state: the right notification and types, the bubble
        up or down, or the service gone. */
-    fun apply() {
+    fun apply(): Boolean {
         val bubble = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
         val mic = if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
         // The bubble holds the microphone type too, when the mic is allowed, so a voice note from
@@ -173,16 +226,20 @@ class CommandService : Service() {
         if (want == 0) want = bubble
         if (want != types) {
             val phone = if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL else 0
-            if (!promote(want) && !promote(want and phone.inv()) && !promote(want and mic.inv() and phone.inv()) && !promote(bubble)) {
+            val candidates = listOf(want, want and phone.inv(), want and mic.inv() and phone.inv(), bubble)
+                .distinct().filter { it != 0 || Build.VERSION.SDK_INT < 34 }
+            if (candidates.none(::promote)) {
                 stopSelf()
-                return
+                return false
             }
         } else {
             getSystemService(NotificationManager::class.java).notify(NOTE_ID, note())
         }
+        if (workersStarted) floatMode.refreshPermission()
         // The bubble steps aside while the front desk rings, so it never sits on the call screen.
         overlay.show(canBubble(this) && !appVisible && !ringingNow)
         overlay.update()
+        return true
     }
 
     /* startForeground with these types. The system can refuse the microphone type, most often
@@ -193,6 +250,7 @@ class CommandService : Service() {
         micReady = Build.VERSION.SDK_INT < 30 || (want and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0
         true
     } catch (e: Exception) {
+        Log.w("CCService", "Foreground service type ${want.toString(16)} refused: ${e.javaClass.simpleName}")
         false
     }
 
@@ -203,8 +261,11 @@ class CommandService : Service() {
             "text" -> openApp("keys")
             "pa" -> openApp("pa")
             "fleet" -> openApp("fleet")
-            "mute", "pause" -> CCNativePlugin.send(JSONObject().put("do", what))
-            "hangup" -> CCNativePlugin.send(JSONObject().put("do", "hangup")) { heard ->
+            // A native call (the NativeCall spike) is hung up and muted here, not by the page.
+            "mute" -> if (NativeCall.live) NativeCall.setMuted(!NativeCall.muted)
+                else CCNativePlugin.send(JSONObject().put("do", what))
+            "pause" -> CCNativePlugin.send(JSONObject().put("do", what))
+            "hangup" -> if (NativeCall.live) NativeCall.hangUp(this) else CCNativePlugin.send(JSONObject().put("do", "hangup")) { heard ->
                 // No page to hang up means no call. Drop the notification anyway.
                 if (!heard) callEnded(this)
             }
@@ -214,8 +275,8 @@ class CommandService : Service() {
     }
 
     private fun openApp(go: String) {
-        val open = Intent(this, MainActivity::class.java)
-            .putExtra(MainActivity.EXTRA_GO, go)
+        val open = Intent(this, ConsoleActivity::class.java)
+            .putExtra(ConsoleActivity.EXTRA_GO, go)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         startActivity(open)
     }
@@ -236,12 +297,17 @@ class CommandService : Service() {
                 setShowBadge(false)
             }
         )
-        Notices.channels(applicationContext)
     }
 
     private fun note(): Notification {
+        val openScreen = when {
+            !callLive -> Intent(this, ConsoleActivity::class.java)
+            NativeCall.live -> Intent(this, NativeCallScreen::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            else -> Intent(this, ConsoleActivity::class.java).putExtra(ConsoleActivity.EXTRA_GO, "return-call")
+        }
         val open = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+            this, if (callLive) 5 else 0, openScreen, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val b = NotificationCompat.Builder(this, if (callLive) CHANNEL_CALL else CHANNEL_BUBBLE)
             .setSmallIcon(R.drawable.ic_note)
@@ -310,6 +376,8 @@ class CommandService : Service() {
             private set
 
         private var instance = WeakReference<CommandService>(null)
+
+        fun focusChanged() = main.post { instance.get()?.focusRestart() }
 
         /* Float this agent's face over every app (the assistant bar and the chat menu ask). */
         fun float(ctx: Context, id: String, name: String?) {
@@ -400,7 +468,7 @@ class CommandService : Service() {
         private const val SETTINGS = "settings"
         private const val KEY_THEME = "wheel_theme"
 
-        /* The bubble is retired (The owner, 25 October 2026: "I barely even use it"). The power
+        /* The bubble is retired. The power
            button's assistant panel takes its place. Its code stays until that panel ships. */
         const val BUBBLE = false
 
@@ -444,6 +512,7 @@ class CommandService : Service() {
         }
 
         fun callStarted(ctx: Context) = main.post {
+            Diagnosis.record("call_start")
             DeskTelecom.started(ctx.applicationContext)
             CallAudio.started(ctx)
             callLive = true
@@ -459,10 +528,22 @@ class CommandService : Service() {
         }
 
         fun callEnded(ctx: Context) = main.post {
-            DeskTelecom.stopped()
-            CallAudio.ended(ctx)
-            callLive = false
+            if (!callLive) return@post
+            releaseCall(ctx)
             refresh(ctx.applicationContext)
+        }
+
+        private fun releaseCall(ctx: Context, serviceStopping: Boolean = false) {
+            if (callLive) {
+                Diagnosis.record("call_end")
+                Diagnosis.upload(finished = true)
+            }
+            callLive = false
+            callSince = 0L
+            muted = false
+            paused = false
+            CallAudio.ended(ctx, immediate = serviceStopping)
+            DeskTelecom.stopped()
         }
 
         fun callState(isMuted: Boolean, isPaused: Boolean) = main.post {

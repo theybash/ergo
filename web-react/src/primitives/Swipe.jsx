@@ -1,14 +1,18 @@
-/* A right swipe means done (from user feedback: "Right swipe generally should mean done").
+/* A right swipe means done .
    The row follows the finger; past a third of its width, or 110 px, it slides off and `onDone`
    runs. Short of that it springs back. Only a finger swipes: a mouse at the desk keeps its clicks
    and text selection. The page still scrolls up and down, because only a mostly sideways drag is
    taken. A tap that ends a swipe does not also open the row.
 
-   A left swipe means drop (from user feedback: "This is not done, this is circumstances
-   changed"). With `onDrop`, the row follows the finger left too; past the same mark it springs
+   A left swipe means drop. With `onDrop`, the row follows the finger left too; past the same mark it springs
    back and `onDrop` runs, which asks first. The row stays until he says yes. */
 
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+
+function stopListening(lift) {
+  window.removeEventListener('pointerup', lift)
+  window.removeEventListener('pointercancel', lift)
+}
 
 export default function Swipe({ onDone, onDrop, label = 'Done', dropLabel = 'Drop', className = '', children }) {
   const [dx, setDx] = useState(0)
@@ -23,12 +27,16 @@ export default function Swipe({ onDone, onDrop, label = 'Done', dropLabel = 'Dro
   function slide(x) { off.current = x; setDx(x) }
   // One function for the window, the same on every render, so it can be taken off again.
   const latest = useRef(null)
-  const lift = useRef(function () { latest.current() })
+  const lift = useRef(function (e) { latest.current(e) })
+  useEffect(function () {
+    const listener = lift.current
+    return function () { stopListening(listener) }
+  }, [])
 
   /* The lift is heard on the window too. On 25 October a row stayed half swiped: the lift never
      reached the row, because the list redrew under the finger and the capture was lost. */
   function down(e) {
-    if (e.pointerType === 'mouse' || (!onDone && !onDrop)) { return }
+    if (at.current || e.pointerType === 'mouse' || (!onDone && !onDrop)) { return }
     at.current = { x: e.clientX, y: e.clientY, side: null, id: e.pointerId }
     setHeld(true)
     swiped.current = false
@@ -45,22 +53,20 @@ export default function Swipe({ onDone, onDrop, label = 'Done', dropLabel = 'Dro
       if (a.side === 'x') { try { box.current.setPointerCapture(e.pointerId) } catch { /* moves still come */ } }
     }
     if (a.side === 'x') { swiped.current = true; slide(onDrop ? x : Math.max(0, x)) }
-    if (a.side === 'y') { at.current = null }
   }
-  function up() {
-    window.removeEventListener('pointerup', lift.current)
-    window.removeEventListener('pointercancel', lift.current)
+  function up(e) {
     const a = at.current
-    if (!a) { return }
+    if (!a || a.id !== e.pointerId) { return }
+    stopListening(lift.current)
     at.current = null
     setHeld(false)
-    if (a.side !== 'x') { if (off.current) { slide(0) } return }
+    if (a.side !== 'x' || e.type === 'pointercancel') { if (off.current) { slide(0) } return }
     const dx = off.current
     const width = box.current ? box.current.offsetWidth : 300
     if (onDrop && -dx > Math.min(110, width / 3)) {
       slide(0)
       onDrop()
-    } else if (dx > Math.min(110, width / 3)) {
+    } else if (onDone && dx > Math.min(110, width / 3)) {
       setGone(true)
       slide(width)
       window.setTimeout(function () {

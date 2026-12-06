@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { agentShown } from './api'
 import { onTasks } from './fleetStore'
 
@@ -9,22 +9,26 @@ import { onTasks } from './fleetStore'
  * (nags.py writes the card first), and when the page comes back into view. A daemon without
  * the route answers 404, and then there are simply no job cards.
  */
+const EMPTY = []
+
 export default function useAgentShown(id, jobTick = 0) {
-  const [shown, setShown] = useState([])
+  const [result, setResult] = useState(null)
+  const latest = useRef(0)
 
   const load = useCallback(function () {
     if (!id) { return }
+    const request = ++latest.current
     agentShown(id).then(
-      function (got) { setShown((got && got.shown) || []) },
+      function (got) {
+        if (latest.current === request) { setResult({ id, rows: got?.shown || EMPTY }) }
+      },
       function () { /* keep what is on screen */ },
     )
   }, [id])
 
   useEffect(function () {
-    /* oxlint-disable-next-line react/set-state-in-effect -- a new agent must not show the last
-     * one's cards while its own are fetched. */
-    setShown([])
     load()
+    return function () { latest.current += 1 }
   }, [id, load])
 
   useEffect(function () {
@@ -44,5 +48,5 @@ export default function useAgentShown(id, jobTick = 0) {
     return function () { document.removeEventListener('visibilitychange', back) }
   }, [load])
 
-  return shown
+  return result?.id === id ? result.rows : EMPTY
 }

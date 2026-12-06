@@ -26,7 +26,11 @@
    Above 720px this box is the only scroller on the page. Under it the box has no height of its
    own and the page scrolls instead, so every measurement asks which of the two is moving. */
 
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { ThreadMark, Handoff } from './Threads'
+import { handoff, untag } from './threadRows'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { spoken } from '../../data/spoken'
+import MicMark from './MicMark'
 import ApprovalCard from './ApprovalCard'
 import CallRow from './CallRow'
 import JobCard from './JobCard'
@@ -45,6 +49,7 @@ import Recap from './Recap'
 import ToolChips from './ToolChips'
 import Turn from './Turn'
 import { isShowCard, isShowResult } from './show'
+import { thumbnail } from '../feed/VideoPlayer'
 
 // The very bottom, the one place that turns following back on, and how near the top asks for more.
 const AT_FOOT = 2
@@ -121,8 +126,9 @@ function fold(rows, running) {
     }
     if (done && last > 0) {
       /* A card the agent showed him stays in view, above the answer, not inside the fold. */
-      const cards = turn.filter(function (r, i) { return i !== last && isShowCard(r) })
-      const work = turn.filter(function (r, i) { return i !== last && !isShowCard(r) && !isShowResult(r) })
+      /* So does a handoff to another agent: who else worked on it is part of the story. */
+      const cards = turn.filter(function (r, i) { return i !== last && (isShowCard(r) || handoff(r)) })
+      const work = turn.filter(function (r, i) { return i !== last && !isShowCard(r) && !isShowResult(r) && !handoff(r) })
       /* Keyed by the answer, not by the first row: older rows join the top of a cut-off turn,
          and a key that changed with them remounted the fold and lost the reader's place. */
       if (work.length) { out.push({ work: true, rows: work, key: 'work-' + turn[last].key }) }
@@ -139,7 +145,7 @@ function fold(rows, running) {
        the fold. */
     const asked = r.kind === 'tool' && r.tool === 'AskUserQuestion'
     const tapped = r.kind === 'result' && !r.error && answered(r.text) !== null
-    if ((r.kind === 'text' && r.who === 'operator') || r.kind === 'call' || r.kind === 'shown' ||
+    if ((r.kind === 'text' && r.who === 'operator') || r.kind === 'call' || r.kind === 'shown' || r.kind === 'thread' ||
         asked || tapped) {
       close(true)
       out.push({ row: r })
@@ -224,8 +230,7 @@ function whenOf(row) {
 }
 
 /* The day a drawn item belongs to, and its name over the log: Today, Yesterday, a weekday this
-   week, else the date (from user feedback: "if it's like three days ago, it will just show
-   the timestamp again. It's useless to me if it doesn't show the day"). */
+   week, else the date. */
 function dayOf(item) {
   const r = item.work ? item.rows[0] : item.row
   if (!r) { return null }
@@ -274,7 +279,7 @@ export default function Log({
   id, active, rows, hasMore, loadOlder,
   echo, live, said, held, tools, thinking, cards, busyAsk, notes, sendTick,
   onPerm, onQuestion, onQuestionDone, onSkip, recap, onRecapClose, calls, shownJobs, name,
-  unreadAfter,
+  unreadAfter, threads, onThread, empty,
 }) {
   const box = useRef(null)
   // Whether this is the tab on screen, for the listeners, which are set once.
@@ -346,6 +351,18 @@ export default function Log({
   }, [])
 
   // A new agent opens at the bottom of its own conversation, never where the last one was.
+  /* A video in a reply gets a frame as its picture: the phone's web view shows a black box for a
+     video that has not played. The markdown is redrawn
+     often, so every draw looks again; the frame itself is made once per file. */
+  useEffect(function () {
+    const el = box.current
+    if (!el) { return }
+    el.querySelectorAll('.md-video video:not([poster])').forEach(function (v) {
+      const src = v.getAttribute('src')
+      thumbnail(src).then(function (url) { if (url && v.isConnected) { v.setAttribute('poster', url) } })
+    })
+  })
+
   /* Copy on a code block: one listener for the whole log, because the blocks are drawn from
      markdown and carry no React handlers of their own. */
   useEffect(function () {
@@ -528,7 +545,9 @@ export default function Log({
   useEffect(function () {
     const el = box.current
     const log = el && el.querySelector('.log')
-    if (!el || !log || typeof ResizeObserver !== 'function') { return undefined }
+    const viewport = window.visualViewport
+    const root = document.documentElement
+    if (!active || !el || !log || typeof ResizeObserver !== 'function') { return undefined }
     function pin() {
       if (!shows.current || !el.isConnected || el !== box.current) { return }
       if (aim.current && settling.current) { toNew(el); return }
@@ -537,42 +556,40 @@ export default function Log({
       tall.current = el.scrollHeight
       lastY.current = owns(el) ? el.scrollTop : window.scrollY
     }
-    /* The keyboard is up when he is typing and the window lost a fifth of the tallest height it
-       has had. The tab bar then hides (chat.css), so the chat keeps more than three lines. */
+    // Some phones shrink the visible area but leave fixed elements on the old bottom edge.
     let tallest = window.innerHeight
     function keyboard() {
       if (!shows.current || !el.isConnected || el !== box.current) { return }
-      const h = vvHeight()
+      const h = viewport ? viewport.height * viewport.scale : window.innerHeight
       tallest = Math.max(tallest, h)
-      const a = document.activeElement
-      const typing = !!a && (a.tagName === 'TEXTAREA' || a.tagName === 'INPUT')
-      document.documentElement.classList.toggle('kb-up', typing && h < tallest * 0.8)
+      const target = el.parentElement?.querySelector('.composer-wrap')
+      const typing = target?.contains(document.activeElement) && document.activeElement.tagName === 'TEXTAREA'
+      const up = h < tallest * 0.8 && (typing || root.classList.contains('kb-up'))
+      root.classList.toggle('kb-up', !!up)
+      const inset = up && viewport ? Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop) : 0
+      root.style.setProperty('--keyboard-inset', inset + 'px')
     }
-    function vvHeight() { return window.visualViewport ? window.visualViewport.height : window.innerHeight }
     function both() { keyboard(); pin() }
-    /* Only the keyboard really closing (a resize) takes kb-up away, never the text box losing
-       focus. A tap on Send takes the focus first: the tab bar came back at once, the composer
-       jumped up under the finger, and the tap missed the arrow. */
-    function left() { pin() }
     document.addEventListener('focusin', both)
-    document.addEventListener('focusout', left)
     const seen = new ResizeObserver(pin)
     seen.observe(log)
     seen.observe(el)
     const composer = document.querySelector('.composer-wrap')
     if (composer) { seen.observe(composer) }
-    const vv = window.visualViewport
-    if (vv) { vv.addEventListener('resize', both) }
+    viewport?.addEventListener('resize', both)
+    viewport?.addEventListener('scroll', both)
     window.addEventListener('resize', both)
+    keyboard()
     return function () {
       seen.disconnect()
-      if (vv) { vv.removeEventListener('resize', both) }
+      viewport?.removeEventListener('resize', both)
+      viewport?.removeEventListener('scroll', both)
       window.removeEventListener('resize', both)
       document.removeEventListener('focusin', both)
-      document.removeEventListener('focusout', left)
-      document.documentElement.classList.remove('kb-up')
+      root.classList.remove('kb-up')
+      root.style.removeProperty('--keyboard-inset')
     }
-  }, [])
+  }, [active])
 
   /* The reader's hand going up is a decision, taken at once: a wheel turned up, a finger dragging
      down the glass, Page Up, the up arrow or Home. The log stops following the moment it happens,
@@ -720,7 +737,9 @@ export default function Log({
   /* Your message not yet in the record means the last turn in it is the one before, finished.
      Counting the echo as running drew that turn open for the second the record took. */
   const running = !!(live || thinking || (tools && tools.length) || (said && said.length)) && !echo
-  const drawn = fold(withCalls(rows, calls, hasMore, shownJobs), running)
+  const drawn = useMemo(function () {
+    return fold(withCalls(rows, calls, hasMore, shownJobs), running)
+  }, [rows, calls, hasMore, shownJobs, running])
 
   /* The finished turn stays drawn from `settled` until the rows that replace it are in: the
      history changes, or already ends with the same words. */
@@ -740,94 +759,114 @@ export default function Log({
   if (held && !keep && heldFor.current.next === rows && apiError(last) &&
     !lost.current.has(id + '\u0000' + last.key)) {
     const gone = held.texts.filter(function (text) { return !inRecord(rows, text) })
-    if (gone.length) { lost.current.set(id + '\u0000' + last.key, gone) }
+    if (gone.length) { lost.current = new Map(lost.current).set(id + '\u0000' + last.key, gone) }
   }
 
-  // One drawn item: a call, a job's card, a message, or a fold of the agent's work.
-  function draw(item) {
-    if (!item.work && item.row.kind === 'call') {
-      return <CallRow key={item.row.key} call={item.row.call} onOpen={setCallOpen} />
+  // A live word changes only the live reply. Reuse the history until its inputs change.
+  const unsavedByRow = lost.current
+  const history = useMemo(function () {
+    // A handoff's state comes from its tool result, by the tool call's id.
+    const results = new Map()
+    rows.forEach(function (r) { if (r.kind === 'result' && r.id) { results.set(r.id, r) } })
+    function handed(r) {
+      const res = results.get(r.id)
+      if (!res) { return running ? 'working' : 'sent' }
+      if (res.error) { return 'failed' }
+      return /background|launched|async|started/i.test(String(res.text || '').slice(0, 300)) ? 'started' : 'done'
     }
-    if (!item.work && item.row.kind === 'shown') {
-      return <JobCard key={item.row.key} item={item.row.shown} agent={id} />
-    }
-    if (!item.work) {
-      const unsaved = lost.current.get(id + '\u0000' + item.row.key)
-      if (!unsaved) { return <Turn key={item.row.key} row={item.row} agent={id} /> }
+
+    // One drawn item: a call, a job's card, a message, or a fold of the agent's work.
+    function draw(item) {
+      if (!item.work && item.row.kind === 'thread') {
+        const t = (threads || []).find(function (x) { return x.id === item.row.tid })
+        return <ThreadMark key={item.row.key} thread={t} onOpen={onThread} />
+      }
+      const h = !item.work && handoff(item.row)
+      if (h) { return <Handoff key={item.row.key} from={name} h={h} state={handed(item.row)} /> }
+      if (!item.work && item.row.kind === 'call') {
+        return <CallRow key={item.row.key} call={item.row.call} onOpen={setCallOpen} />
+      }
+      if (!item.work && item.row.kind === 'shown') {
+        return <JobCard key={item.row.key} item={item.row.shown} agent={id} />
+      }
+      if (!item.work) {
+        const unsaved = unsavedByRow.get(id + '\u0000' + item.row.key)
+        if (!unsaved) { return <Turn key={item.row.key} row={item.row} agent={id} /> }
+        return (
+          <Fragment key={item.row.key}>
+            {unsaved.map(function (text, i) {
+              return <LiveReply key={'lost-' + i} text={text} agent={id} done />
+            })}
+            <p className="stamp">Not saved</p>
+            <Turn row={item.row} agent={id} />
+          </Fragment>
+        )
+      }
+      const shown = !!open[item.key]
+      const n = steps(item.rows)
       return (
-        <Fragment key={item.row.key}>
-          {unsaved.map(function (text, i) {
-            return <LiveReply key={'lost-' + i} text={text} agent={id} done />
-          })}
-          <p className="stamp">Not saved</p>
-          <Turn row={item.row} agent={id} />
-        </Fragment>
+        <div className="ch-work" key={item.key}>
+          <button
+            type="button"
+            className="ch-work-toggle"
+            aria-expanded={shown}
+            onClick={function () {
+              setOpen(function (was) { return { ...was, [item.key]: !was[item.key] } })
+            }}
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M9 6l6 6-6 6"></path>
+            </svg>
+            {(shown ? 'Hide workings' : 'Show workings') + (n ? ' · ' + n + (n === 1 ? ' step' : ' steps') : '')}
+          </button>
+          {shown ? item.rows.map(function (r) { return <Turn key={r.key} row={r} agent={id} /> }) : null}
+        </div>
       )
     }
-    const shown = !!open[item.key]
-    const n = steps(item.rows)
-    return (
-      <div className="ch-work" key={item.key}>
-        <button
-          type="button"
-          className="ch-work-toggle"
-          aria-expanded={shown}
-          onClick={function () {
-            setOpen(function (was) { return { ...was, [item.key]: !was[item.key] } })
-          }}
-        >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M9 6l6 6-6 6"></path>
-          </svg>
-          {(shown ? 'Hide workings' : 'Show workings') + (n ? ' · ' + n + (n === 1 ? ' step' : ' steps') : '')}
-        </button>
-        {shown ? item.rows.map(function (r) { return <Turn key={r.key} row={r} agent={id} /> }) : null}
-      </div>
-    )
-  }
+
+    let lastDay = ''
+    return runsOf(drawn).map(function (run) {
+      const d = dayOf(run.items[0])
+      const name = d ? d.toDateString() : lastDay
+      const day = name !== lastDay
+        ? <p className="ch-day" key={'day-' + name}>{dayName(d)}</p>
+        : null
+      lastDay = name
+      const line = fresh.key && run.items.some(function (it) { return keyOf(it) === fresh.key })
+        ? <p className="ch-newline" key={'new-' + fresh.key}>New</p>
+        : null
+      // The outer group needs a key too. An unkeyed array remounts its messages when
+      // older groups are prepended, even when the messages inside it have keys.
+      // Use the last item so older system messages can join the start of a run.
+      return (
+        <Fragment key={keyOf(run.items[run.items.length - 1])}>
+          {day}{line}
+          {run.items.length > 1
+            ? <SysRun items={run.items}>{run.items.map(draw)}</SysRun>
+            : draw(run.items[0])}
+        </Fragment>
+      )
+    })
+  }, [rows, drawn, fresh.key, id, name, onThread, open, running, threads, unsavedByRow])
 
   return (
     <div className="chat-scroll" id="chat-scroll" ref={box} onScroll={watch} onClick={tapImage}>
       <div className="log">
-        {hasMore ? <p className="ch-older-quiet">Older messages load as you scroll up.</p> : null}
+        {hasMore && drawn.length ? <p className="ch-older-quiet">Older messages load as you scroll up.</p> : null}
 
         <Recap recap={recap} onClose={onRecapClose} />
 
         {drawn.length === 0 && !live && !echo
-          ? <p className="ch-empty">Nothing said yet.</p>
+          ? <p className="ch-empty">{empty || 'Nothing said yet.'}</p>
           : null}
 
-        {(function () {
-          let lastDay = ''
-          return runsOf(drawn).map(function (run) {
-            const d = dayOf(run.items[0])
-            const name = d ? d.toDateString() : lastDay
-            const day = name !== lastDay
-              ? <p className="ch-day" key={'day-' + name}>{dayName(d)}</p>
-              : null
-            lastDay = name
-            const line = fresh.key && run.items.some(function (it) { return keyOf(it) === fresh.key })
-              ? <p className="ch-newline" key={'new-' + fresh.key}>New</p>
-              : null
-            // The outer group needs a key too. An unkeyed array remounts its messages when
-            // older groups are prepended, even when the messages inside it have keys.
-            // Use the last item so older system messages can join the start of a run.
-            return (
-              <Fragment key={keyOf(run.items[run.items.length - 1])}>
-                {day}{line}
-                {run.items.length > 1
-                  ? <SysRun items={run.items}>{run.items.map(draw)}</SysRun>
-                  : draw(run.items[0])}
-              </Fragment>
-            )
-          })
-        })()}
+        {history}
 
         {echo
           ? (
             <article className="turn you">
-              <Prose text={echo.text} className="bubble" />
-              <p className="stamp">{echo.mark}</p>
+              <Prose text={untag(spoken(echo.text).text)} className="bubble" />
+              <p className="stamp"><MicMark on={spoken(echo.text).dictated} />{echo.mark}</p>
             </article>
           )
           : null}
@@ -868,7 +907,7 @@ export default function Log({
               ask={ask}
               receipt={card.receipt}
               busy={busyAsk === ask.id}
-              onAnswer={function (question, text) { return onQuestion(ask, question, text) }}
+              onAnswer={function (answers) { return onQuestion(ask, answers) }}
               onFinished={function (text) { onQuestionDone(ask, text) }}
               onSkip={function () { onSkip(ask) }}
             />

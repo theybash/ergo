@@ -22,7 +22,7 @@ import datetime as _dt
 import json
 import threading
 
-from . import clock, config, logs
+from . import clock, config, logs, storage
 
 log = logs.get(__name__)
 
@@ -36,7 +36,8 @@ DEFAULT_HOT_HOURS = 24
 # owner made it: the owner typed it on Insights, and the home agent should know.
 SAYS = {"mine": "The owner added it to the list", "ticked": "It was ticked off",
         "moved": "It was given a new time", "dismissed": "It was dropped from the list",
-        "reopened": "The owner took it up again: it is not done"}
+        "reopened": "He took it up again: it is not done",
+        "released": "The Owed item it waited on is done, so it is on his list now, with its nags"}
 WHO = {"owner": "by the owner", "desk": "by the front desk, from the owner's answer on a call"}
 
 _lock = threading.RLock()
@@ -90,6 +91,8 @@ def _line(task, now):
         bits.append("due " + _when(task["due"]) + (" (overdue)" if task["due"] < now else ""))
     if task["state"] == "owed":
         bits.append(f"owed by {task.get('who') or '?'}")
+    if task.get("waits_for"):
+        bits.append(f"nags wait for Owed item {task['waits_for']}")
     return ("HOT | " if is_hot(task, now) else "") + " | ".join(bits)
 
 
@@ -116,8 +119,8 @@ def report_text(agent, changes, now=None):
                  "You have no open tasks on the owner's list.")
     lines.extend("- " + line for line in open_)
     lines.append("")
-    lines.append("A task with a due time has nag runs: each one reminds the owner once, by the task's "
-                 "brief, and sets the next. Give a task a brief, a time or nags off with task_nag.")
+    lines.append("A nag run reminds him once by the task's brief and sets the next run. "
+                 "Use task_nag to change the brief or time, pause for an Owed item, or turn nags off.")
     lines.append("Act on it as your house CLAUDE.md says under \"You own your tasks\".")
     return "\n".join(lines)
 
@@ -127,13 +130,16 @@ def _deliver(agent, text, hot):
     from . import broker
 
     def go():
+        if hot:
+            try:
+                if broker.send(agent, text, wake=True):
+                    return
+            except Exception:
+                log.exception("owners: the immediate report to %s failed", agent)
         try:
-            if hot:
-                broker.send(agent, text, wake=True)
-            else:
-                broker.leave(agent, text)
+            broker.leave(agent, text)
         except Exception:
-            log.exception("owners: the report to %s did not go", agent)
+            log.exception("owners: the report to %s could not be held", agent)
     threading.Thread(target=go, name=f"owners-{agent}", daemon=True).start()
 
 
@@ -153,17 +159,19 @@ def on_task(event, payload):
     task = (payload or {}).get("task") or {}
     if task.get("agent") != tasks.OWNER_ID:
         return
+    if kind == "nag_released" and payload.get("resolution") == "dismissed":
+        report(task, "The Owed item it waited on was dropped. Its nags can now run")
     if kind in SAYS:
         actor = payload.get("actor") or tasks.OWNER_ID
         agent = owner(task)
-        if actor != agent and not (kind == "mine" and actor != tasks.OWNER_ID):
+        if kind == "released" or (actor != agent and not (kind == "mine" and actor != tasks.OWNER_ID)):
             what = SAYS[kind]
             if kind == "moved" and task.get("due"):
                 what += f", {_when(task['due'])}"
-            if kind != "mine":
+            if kind not in ("mine", "released"):
                 what += " " + WHO.get(actor, f"by {tasks._name(actor)}")
             report(task, what)
-    if kind in ("mine", "owed", "moved", "ticked", "dismissed", "reopened"):
+    if kind in ("mine", "owed", "moved", "ticked", "dismissed", "reopened", "released"):
         arm()
 
 
@@ -190,23 +198,25 @@ def _told():
 
 
 def _save_told(told):
-    tmp = _told_file().with_suffix(".tmp")
-    tmp.write_text(json.dumps(told))
-    tmp.replace(_told_file())
+    storage.write_text(_told_file(), json.dumps(told))
 
 
 def due_check():
     """Every open task whose due time passed and was not reported for that time yet. One report
     per owner, however many fell due at once."""
     now = clock.now()
+    # Read before this module's lock is taken. A task change holds the tasks lock and then takes
+    # this one (on_task calls arm). Taking them here in the other order could stop both threads
+    # for good, and every task call after them.
+    open_ = _his_open()
     with _lock:
         told = _told()
-        late = [t for t in _his_open() if t.get("due") and t["due"] <= now
+        late = [t for t in open_ if t.get("due") and t["due"] <= now
                 and told.get(t["id"]) != t["due"]]
         for t in late:
             told[t["id"]] = t["due"]
         if late:
-            open_ids = {t["id"] for t in _his_open()}
+            open_ids = {t["id"] for t in open_}
             _save_told({k: v for k, v in told.items() if k in open_ids})
     by_owner = {}
     for t in late:
@@ -228,7 +238,7 @@ def arm():
     global _timer
     now = clock.now()
     told = _told()
-    coming = [t["due"] for t in _his_open() if t.get("due") and t["due"] > now
+    coming = [t["due"] for t in _his_open() if t.get("due")
               and told.get(t["id"]) != t["due"]]
     with _lock:
         if _timer:
@@ -236,7 +246,7 @@ def arm():
             _timer = None
         if not coming:
             return None
-        wait = min(coming) - now + 1.0
+        wait = max(1.0, min(coming) - now + 1.0)
         _timer = threading.Timer(wait, due_check)
         _timer.daemon = True
         _timer.start()

@@ -4,9 +4,13 @@ The terminal is faked, because what is being tested is when the broker types, no
 with the bytes.
 """
 
+import threading
 import time
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from commandcenter import broker, config, mailbox
+from commandcenter.terminal import Terminal
 from tests.harness import Case
 
 
@@ -34,6 +38,22 @@ class FakeTerminal:
 
     def working(self):
         return False
+
+
+class TerminalInput(Case):
+    def test_no_enter_is_sent_if_the_terminal_took_only_part_of_the_paste(self):
+        term = Terminal.__new__(Terminal)
+        term.input_lock = threading.RLock()
+        term.exited_at = None
+        written = []
+
+        def short_write(data):
+            written.append(data)
+            return len(data) // 2
+
+        term.proc = SimpleNamespace(isalive=lambda: True, write=short_write)
+        self.assertFalse(term.submit("a test"))
+        self.assertEqual(written, [b"\x1b[200~a test\x1b[201~"])
 
 
 class Sending(Case):
@@ -84,6 +104,18 @@ class Sending(Case):
         self.assertEqual(mailbox.waiting("box", everything=True), 1)
         self.assertEqual(mailbox.waiting("box"), 0, "put back still quiet")
 
+    def test_a_submit_exception_keeps_the_same_mailbox_message_on_disk(self):
+        self.agent("box")
+        term = FakeTerminal(last_output=time.time() + IDLE)
+        self.install(term)
+        mailbox.hold("box", "keep this")
+        before = mailbox.waiting_list("box")
+        with patch.object(term, "submit", side_effect=RuntimeError("terminal stopped")):
+            with self.assertRaises(RuntimeError):
+                broker.send("box", "new text")
+        mailbox.reset()
+        self.assertEqual(mailbox.waiting_list("box"), before)
+
     def test_it_waits_for_a_terminal_that_is_still_drawing(self):
         """The bug: a cord reported "sent" and the text never appeared, because the interface was
         mid-redraw. Silence is the readiness signal, and nothing was silent yet."""
@@ -104,26 +136,104 @@ class Sending(Case):
         broker.send("box", "hello")
         self.assertLess(time.time() - started, 0.5, "there was nothing to wait for")
 
-    def test_a_terminal_that_has_drawn_nothing_yet_is_waited_for_to_the_cap(self):
-        """That is a startup condition: the process has not painted its interface, so typing is lost.
-
-        The cap is what stops it waiting for ever, and it is lowered here rather than spending eight
-        seconds of the suite proving one branch.
-        """
-        from commandcenter import config
-        config.PROMPT_WAIT = 0.6
+    def test_a_slow_claude_prompt_keeps_the_message_until_it_can_be_pasted(self):
+        config.PROMPT_WAIT = 0.2
         self.agent("box")
         term = FakeTerminal(last_output=None)
         self.install(term)
-        started = time.time()
-        broker.send("box", "hello")
-        self.assertGreaterEqual(time.time() - started, 0.5)
-        self.assertEqual(term.submitted, ["hello"], "it sends anyway rather than holding for ever")
+        with patch.object(broker.threading, "Thread"):
+            self.assertEqual(broker.send("box", "first task"), "held")
+        self.assertEqual(term.submitted, [])
+        self.assertEqual(mailbox.waiting("box"), 1)
+        term.last_output = time.time() + IDLE
+        broker._deliver_held("box", term)
+        self.assertEqual(term.submitted, ["first task"])
+        self.assertEqual(mailbox.waiting("box"), 0)
+
+    def test_codex_keeps_a_message_until_the_normal_prompt_is_drawn(self):
+        term = FakeTerminal(last_output=time.time() + IDLE)
+        term.codex_prompt_drawn = False
+        normal = "› Ask Codex to do anything   ? for shortcuts".encode()
+        blocked = normal + b" Welcome to Codex. Press enter to continue."
+        term.recent_output = lambda: blocked
+        self.agent("box", engine="codex")
+        self.install(term)
+        self.assertFalse(broker._wait_for_prompt(term, cap=0.2, codex_terminal=True))
+        mailbox.hold("box", "first task")
+        term.recent_output = lambda: blocked + normal
+        broker._deliver_held("box", term)
+        self.assertEqual(term.submitted, ["first task"])
+        self.assertTrue(term.codex_prompt_drawn)
+
+    def test_a_codex_message_takes_the_chat_path_not_the_screen(self):
+        self.agent("box", engine="codex")
+        self.install(FakeTerminal(last_output=time.time() + IDLE))
+        with patch.object(broker, "_send_chat_mode", return_value="sent") as chat:
+            self.assertEqual(broker.send("box", "hello"), "sent")
+        chat.assert_called_once()
+
+    def test_a_late_codex_prompt_still_gets_held_mail(self):
+        self.agent("box", engine="codex")
+        term = FakeTerminal(last_output=time.time() + IDLE)
+        self.install(term)
+        mailbox.hold("box", "first task")
+        with patch.object(broker, "_wait_for_prompt", side_effect=[False, True]) as wait:
+            broker._deliver_held("box", term)
+        self.assertEqual(wait.call_count, 2)
+        self.assertEqual(term.submitted, ["first task"])
+        self.assertEqual(mailbox.waiting("box"), 0)
 
     def test_a_terminal_that_refuses_the_text_says_so(self):
         self.agent("box")
         self.install(FakeTerminal(last_output=time.time() + IDLE, accepts=False))
         self.assertFalse(broker.send("box", "hello"))
+
+    def test_an_engine_swap_stops_if_the_old_engine_is_still_alive(self):
+        self.agent("box")
+        term = FakeTerminal(last_output=time.time() + IDLE)
+        self.install(term)
+        broker._modes["box"] = "chat"
+        with patch.object(broker, "_wait_gone", return_value=False):
+            with patch.object(broker, "start_chat") as start_chat:
+                self.assertFalse(broker.send("box", "hello"))
+                self.assertIs(broker.get("box"), term)
+                start_chat.assert_not_called()
+
+            del broker._terminals["box"]
+            broker._chats["box"] = term
+            with patch.object(broker, "Terminal") as start_terminal:
+                with self.assertRaisesRegex(RuntimeError, "chat engine is still running"):
+                    broker.start("box")
+                self.assertIs(broker.chat("box"), term)
+                start_terminal.assert_not_called()
+
+    def test_a_refused_terminal_switch_keeps_live_chat_routing(self):
+        self.agent("box")
+        engine = FakeTerminal(last_output=time.time() + IDLE)
+        broker._chats["box"] = engine
+        broker._modes["box"] = "chat"
+
+        with patch.object(broker, "_wait_gone", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "chat engine is still running"):
+                broker.switch("box", "terminal")
+        self.assertEqual(broker.mode("box"), "chat")
+        self.assertIs(broker.chat("box"), engine)
+        with patch.object(broker, "_send_chat", return_value="sent") as send:
+            self.assertEqual(broker.send("box", "hello", wake=True), "sent")
+        send.assert_called_once_with("box", "hello")
+
+    def test_a_new_model_closes_the_engine_when_its_turn_ends(self):
+        self.agent("box")
+        engine = FakeTerminal()
+        engine.working = lambda: True
+        broker._chats["box"] = engine
+        with patch.object(broker, "sleep") as sleep, patch.object(broker, "_book"):
+            self.assertEqual(broker.settings_changed("box"), "after this turn")
+            sleep.assert_not_called()
+            broker.turn_ended("box")
+            sleep.assert_called_once_with("box")
+            engine.working = lambda: False
+            self.assertEqual(broker.settings_changed("box"), "now")
 
     def test_a_dead_terminal_is_the_same_as_no_terminal(self):
         self.agent("box")
@@ -150,15 +260,16 @@ class Sending(Case):
         self.assertEqual(mailbox.waiting("box", everything=True), 2)
 
         sent = []
-        self.addCleanup(setattr, broker, "send", broker.send)
-        broker.send = lambda aid, text, wake=False: sent.append((aid, text, wake)) or "sent"
+        chat = type("Chat", (), {"say": lambda _, text: sent.append(text) or True})()
+        for name, replacement in (("start_chat", lambda agent: chat), ("_wait_gone", lambda term: True)):
+            self.addCleanup(setattr, broker, name, getattr(broker, name))
+            setattr(broker, name, replacement)
         term.busy = False
         broker.turn_ended("box")
         broker.turn_ended("box")
         time.sleep(0.4)
         self.assertEqual(len(sent), 1, "once, however often the end is seen")
-        self.assertIn("a task report", sent[0][1])
-        self.assertTrue(sent[0][2])
+        self.assertIn("a task report", sent[0])
         self.assertEqual(mailbox.waiting("box", everything=True), 0)
 
         broker.leave("box", "another job result")
@@ -180,8 +291,10 @@ class Sending(Case):
         broker._modes["box"] = "chat"
         self.assertEqual(broker.send("box", "an alarm check", wake=True), "held")
         sent = []
-        self.addCleanup(setattr, broker, "send", broker.send)
-        broker.send = lambda aid, text, wake=False: sent.append(text) or "sent"
+        chat = type("Chat", (), {"say": lambda _, text: sent.append(text) or True})()
+        for name, replacement in (("start_chat", lambda agent: chat), ("_wait_gone", lambda term: True)):
+            self.addCleanup(setattr, broker, name, getattr(broker, name))
+            setattr(broker, name, replacement)
         time.sleep(0.3)
         self.assertEqual(sent, [])
         term.busy = False

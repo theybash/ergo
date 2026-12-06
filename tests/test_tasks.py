@@ -9,6 +9,7 @@ import json
 import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from commandcenter import broker, clock, config, inbox, registry, server, tasks
 from tests.harness import Case
@@ -52,6 +53,14 @@ class TaskCase(Case):
 # -- the store -------------------------------------------------------------------
 
 class Store(TaskCase):
+    def test_an_offline_add_retry_cannot_recreate_a_finished_task(self):
+        key = "e" * 32
+        task = tasks.add_mine("Take the printed notes", client_id=key)
+        tasks.tick(task["id"])
+        tasks.reset()
+        retried = tasks.add_mine("Take the printed notes", client_id=key)
+        self.assertEqual((retried["id"], retried["state"]), (task["id"], "ticked"))
+
     def test_an_offer_is_a_card_with_no_plan(self):
         task = self.offer()
         self.assertEqual(task["state"], "offered")
@@ -69,10 +78,52 @@ class Store(TaskCase):
         again = tasks.get(task["id"])
         self.assertEqual((again["state"], again["why"]), ("no", "Not mine"))
 
+    def test_a_task_saved_after_a_torn_row_survives_a_restart(self):
+        self.offer(title="First task")
+        with (config.VAR / "tasks.jsonl").open("ab") as fh:
+            fh.write(b'{"event":"offered","title":"\xe2\x80')
+        saved = self.offer(title="Later task")
+        tasks.reset()
+        self.assertEqual(tasks.get(saved["id"])["title"], "Later task")
+
     def test_an_offer_needs_all_three_fields(self):
         for kw in ({"title": ""}, {"source": ""}, {"deliverable": ""}):
             with self.assertRaises(ValueError):
                 self.offer(**kw)
+
+    def test_an_offer_and_its_plan_are_saved_together(self):
+        from unittest.mock import patch
+
+        with patch.object(tasks.logs, "append_row", wraps=tasks.logs.append_row) as append:
+            offer = tasks.offer(self.juno["id"], "Compare sizes", "A fixture", "A comparison",
+                                ["Find the options", "Compare"])
+        append.assert_called_once()
+        tasks.reset()
+        self.assertEqual(tasks.get(offer["id"])["plan"], ["Find the options", "Compare"])
+        self.assertEqual(tasks.get(offer["id"])["plan_state"], "ready")
+
+    def test_retrying_the_same_completion_keeps_one_result(self):
+        task = self.offer()
+        task_id, agent = task["id"], self.juno["id"]
+        tasks.yes(task_id)
+        first = tasks.done(task_id, agent, "Finished")
+        before = tasks._log_file().read_bytes()
+        tasks.reset()
+        self.assertEqual(tasks.done(task_id, agent, "Finished"), first)
+        self.assertEqual(tasks._log_file().read_bytes(), before)
+        with self.assertRaises(ValueError):
+            tasks.done(task_id, agent, "A replacement")
+
+    def test_an_offer_with_a_bad_plan_leaves_no_card(self):
+        """9 Nov 2026: the card was written, then the plan refused, and the retry was refused too."""
+        with self.assertRaises(ValueError):
+            tasks.offer(self.juno["id"], "Check the deck", "chat", "yes or no",
+                        plan_steps=["only one step"])
+        written = self.events() if (config.VAR / "tasks.jsonl").exists() else []
+        self.assertEqual([e for e in written if e.get("event") == "offered"], [])
+        got = tasks.offer(self.juno["id"], "Check the deck", "chat", "yes or no",
+                          plan_steps=["read it", "say yes or no"])
+        self.assertEqual(got["title"], "Check the deck")
 
     def test_an_unknown_agent_cannot_offer(self):
         with self.assertRaises(KeyError):
@@ -240,6 +291,23 @@ class Reminder(TaskCase):
 # -- the agent's own card --------------------------------------------------------
 
 class Ownership(TaskCase):
+    def test_an_already_due_task_arms_its_due_report(self):
+        from commandcenter import owners
+
+        self.addCleanup(owners.reset)
+        task = tasks.add_mine("Check the parcel", by=self.juno["id"], due=clock.now() - 60)
+        with patch.object(owners.threading, "Timer") as timer, patch.object(owners, "_deliver") as deliver:
+            self.assertEqual(owners.arm(), 1.0)
+            seconds, check = timer.call_args.args
+            self.assertEqual(seconds, 1.0)
+            self.assertEqual(check(), 1)
+            self.assertEqual(check(), 0)
+
+        agent, message, hot = deliver.call_args.args
+        self.assertEqual(agent, self.juno["id"])
+        self.assertIn(task["title"], message)
+        deliver.assert_called_once()
+
     def setUp(self):
         super().setUp()
         self.other = self.agent("job-search")
@@ -286,6 +354,13 @@ class Ownership(TaskCase):
 # -- settings --------------------------------------------------------------------
 
 class Settings(TaskCase):
+    def test_an_invalid_plan_prompt_does_not_change_hot_hours(self):
+        tasks.save_settings({"hot_hours": 12, "plan_prompt": "Short."})
+        with self.assertRaises(ValueError):
+            tasks.save_settings({"hot_hours": 5, "plan_prompt": []})
+        self.assertEqual(tasks.settings()["hot_hours"], 12)
+        self.assertEqual(tasks.settings()["plan_prompt"], "Short.")
+
     def test_the_default_prompt_and_putting_it_back(self):
         self.assertEqual(tasks.settings()["plan_prompt"], tasks.DEFAULT_PLAN_PROMPT)
         self.assertEqual(tasks.save_settings({"plan_prompt": "Short."})["plan_prompt"], "Short.")
@@ -298,7 +373,7 @@ class Settings(TaskCase):
 
 # -- the routes and the tools ----------------------------------------------------
 
-CONSOLE = {"X-Forwarded-For": "100.64.0.2"}
+CONSOLE = {"X-Forwarded-For": "fd7a:115c:a1e0::2"}
 
 
 class Routes(TaskCase):
@@ -324,6 +399,65 @@ class Routes(TaskCase):
 
     def tool(self, name, args):
         return tool_ask(name, args, agent=self.juno["id"], api=self.base)
+
+    def test_task_nags_wait_for_an_owed_item_until_tick_or_drop(self):
+        from commandcenter import fresh, nags, owners, phone, reminders
+
+        agent = self.juno["id"]
+        owed = tasks.add_owed("Signed lease", "Sam", agent)
+        other = tasks.add_owed("Survey", "Casey", self.agent("job-search")["id"])
+        foreign = tasks.add_owed("Work fixture", "Kay", self.work_agent()["id"])
+        added = tool_payload(self.tool("owner_task_add", {
+            "title": "File the lease", "waits_for": owed["id"]}))
+        scheduled_due = clock.now() + 86400
+        existing = tasks.add_mine("Review the survey", by=agent, due=scheduled_due)
+        changed = tool_payload(self.tool("task_nag", {
+            "task_id": existing["id"], "waits_for": other["id"], "next_in_minutes": 15}))
+        self.assertEqual(added["waits_for"], owed["id"])
+        self.assertEqual((changed["waits_for"], changed["next_nag"]), (other["id"], None))
+        for invalid_id in (existing["id"], "0000000000"):
+            with self.subTest(invalid_id=invalid_id):
+                result = self.tool("task_nag", {"task_id": existing["id"], "waits_for": invalid_id})
+                self.assertTrue(result["result"]["isError"])
+        shared = tool_payload(self.tool("owner_task_add", {"title": "Shared item", "waits_for": foreign["id"]}))
+        self.assertEqual(shared["waits_for"], foreign["id"])
+
+        task_id = added["task_id"]
+        self.assertIn(task_id, [task["id"] for task in tasks.listing()["tasks"]])
+        self.assertIn(owed["id"], " ".join(tasks.for_agent(agent)["owner_tasks"]))
+        with patch.object(fresh, "run", return_value={}) as launch:
+            for waiting_id in (task_id, existing["id"]):
+                self.assertIsNone(nags.due_at(tasks.get(waiting_id)))
+                self.assertIsNone(nags.run(waiting_id))
+            launch.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "waiting for an Owed item"):
+                reminders.send(agent, "Review is due", existing["id"])
+            with self.assertRaisesRegex(ValueError, "waiting for an Owed item"):
+                phone.alarm(10, 0, by=agent, task_id=existing["id"])
+
+            clock.advance(120)
+            ticked_at = clock.now()
+            self.assertEqual(self.hit("POST", f"/api/tasks/{owed['id']}/tick", {}, CONSOLE)[0], 200)
+            self.assertIsNone(tasks.get(task_id)["due"])
+            self.assertEqual(nags.due_at(tasks.get(task_id)), ticked_at)
+            nags.run(task_id)
+            launch.assert_called_once()
+
+        clock.advance(60)
+        dropped_at = clock.now()
+        with (patch.object(tasks, "_listeners", [owners.on_task]),
+              patch.object(owners, "_deliver") as deliver, patch.object(owners, "arm")):
+            self.assertEqual(self.hit("POST", f"/api/tasks/{other['id']}/dismiss", {}, CONSOLE)[0], 200)
+        reports = [call.args[1] for call in deliver.call_args_list if call.args[0] == agent]
+        self.assertEqual(len(reports), 1)
+        report = reports[0]
+        self.assertIn("The Owed item it waited on was dropped", report)
+        self.assertIn(existing["title"], report)
+        with patch.object(tasks, "_state", None):
+            restored = tasks.get(existing["id"])
+            self.assertNotIn("waits_for", restored)
+            self.assertEqual(restored["due"], scheduled_due)
+            self.assertEqual(nags.due_at(restored), dropped_at)
 
     def test_the_whole_life_of_a_card_through_the_tools_and_the_console(self):
         got = tool_payload(self.tool("offer_task", {
@@ -390,6 +524,104 @@ class Routes(TaskCase):
         self.assertEqual(got["plan_prompt"], tasks.DEFAULT_PLAN_PROMPT)
         code, got = self.hit("POST", "/api/tasks/settings", {"plan_prompt": "Be short."}, CONSOLE)
         self.assertEqual((code, got["plan_prompt"]), (200, "Be short."))
+
+    def work_agent(self):
+        folder = self.dir / "ergo-work" / "acme"
+        folder.mkdir(parents=True)
+        return registry.create(name="acme", cwd=str(folder))
+
+    def test_registered_agents_see_the_house_schedule(self):
+        from commandcenter import cron
+        owner = self.work_agent()
+        job = cron.add(owner["id"], "Read the inbox", every=3600)
+        self.assertIn(job["id"], [j["id"] for j in tool_payload(self.tool("list_jobs", {}))["jobs"]])
+        self.assertEqual(self.hit("GET", "/api/jobs", headers=CONSOLE)[0], 200)
+
+    def test_alarms_share_the_house_task_list(self):
+        from commandcenter import phone, vault
+        owner = self.work_agent()
+        alarm = phone.alarm(7, 30, "Send the report", by=owner["id"])
+        self.assertEqual(tasks.get(alarm["task"])["side"], vault.SIDE)
+        self.assertEqual(len(phone.open_alarms(alarm["task"])), 1)
+
+    def test_default_agents_see_the_same_house_tasks(self):
+        item = tasks.add_mine("Shopping list", by=self.work_agent()["id"])
+        for name in ("creator", "personal-assistant"):
+            self.agent(name)
+            status, rows = self.hit("GET", "/api/tasks", headers={"X-Platform-Agent": name})
+            self.assertEqual(status, 200)
+            self.assertIn(item["id"], [row["id"] for row in rows["tasks"]])
+
+    def test_a_named_unknown_agent_never_gets_the_console_task_view(self):
+        work = self.work_agent()
+        task = tasks.add_mine("Personal fixture")
+        unknown = {"X-Platform-Agent": "unregistered"}
+        for route in ("/api/tasks", "/api/tasks/done", "/api/tasks/settings",
+                      f"/api/tasks/agent/{self.juno['id']}", "/api/events?topics=tasks"):
+            with self.subTest(route=route):
+                self.assertEqual(self.hit("GET", route, headers=unknown)[0], 403)
+        self.assertEqual(self.hit("POST", "/api/tasks/mine",
+                                  {"title": "Unknown fixture"}, unknown)[0], 403)
+        self.assertEqual(self.hit("GET", "/api/tasks/agent/unregistered",
+                                  headers={"X-Platform-Agent": work["id"]})[0], 404)
+        self.assertIn(task["id"], [row["id"] for row in self.hit("GET", "/api/tasks")[1]["tasks"]])
+
+    def test_moving_an_agent_folder_keeps_its_older_offers(self):
+        old = self.offer(title="Personal offer")
+        folder = self.dir / "ergo-work" / self.juno["id"]
+        folder.mkdir(parents=True)
+        registry.update(self.juno["id"], cwd=str(folder))
+        new = self.offer(title="Work offer")
+        result = tool_payload(self.tool("task_list", {}))
+        for section in ("your_tasks", "your_open_offers"):
+            self.assertEqual({line.split(" | ")[0] for line in result[section]}, {old["id"], new["id"]})
+        status, console = self.hit("GET", "/api/tasks?side=personal", headers=CONSOLE)
+        self.assertEqual(status, 200)
+        self.assertEqual({card["id"] for card in console["tasks"]}, {old["id"], new["id"]})
+
+    def test_only_the_console_reads_and_clears_task_reply_dots(self):
+        from commandcenter import taskreplies
+
+        task_id = tasks.add_mine("Reply-dot fixture")["id"]
+        agent = self.juno["id"]
+        taskreplies.asked(agent, f"[About his own task {task_id}: reply-dot fixture]")
+        self.assertEqual(taskreplies.answered(agent), task_id)
+        headers = {"X-Platform-Agent": agent}
+        path = f"/api/tasks/{task_id}/seen"
+        self.assertEqual(self.hit("GET", "/api/tasks/replied", headers=headers)[0], 403)
+        self.assertEqual(self.hit("POST", path, {}, headers)[0], 403)
+        self.assertEqual(self.hit("GET", "/api/tasks/replied", headers=CONSOLE),
+                         (200, {"ids": [task_id]}))
+        self.assertEqual(self.hit("POST", path, {}, CONSOLE), (200, {"ok": True}))
+        self.assertEqual(self.hit("GET", "/api/tasks/replied", headers=CONSOLE),
+                         (200, {"ids": []}))
+
+    def test_the_done_list_pages_across_the_house(self):
+        work = self.work_agent()
+        clock.freeze(clock.now() + 1)
+        tasks.tick(tasks.add_mine("Pay the electricity bill")["id"])
+        for n in range(tasks.PAGE + 2):
+            clock.freeze(clock.now() + 1)
+            tasks.tick(tasks.add_mine(f"Work task {n}", by=work["id"])["id"])
+        code, got = self.hit("GET", "/api/tasks/done", headers={"X-Platform-Agent": self.juno["id"]})
+        self.assertEqual(len(got["tasks"]), tasks.PAGE)
+        self.assertEqual(got["tasks"][0]["title"], f"Work task {tasks.PAGE + 1}")
+        self.assertTrue(got["more"])
+
+    def test_offer_tools_require_the_registered_callers_own_name(self):
+        task = self.offer()
+        other = self.agent("other")
+        headers = {"X-Platform-Agent": other["id"]}
+        owner = self.juno["id"]
+        task_id = task["id"]
+        for route, body in (
+            ("/api/tasks", {"title": "New fixture", "source": "Test", "deliverable": "A draft"}),
+            (f"/api/tasks/{task_id}/planned", {"steps": ["Find it", "Compare"]}),
+            (f"/api/tasks/{task_id}/done", {"result": "Finished"}),
+        ):
+            with self.subTest(route=route):
+                self.assertEqual(self.hit("POST", route, dict(body, agent=owner), headers)[0], 403)
+        self.assertEqual(tasks.get(task_id)["plan_state"], "none")
 
     def test_a_change_is_published_on_its_own_topic(self):
         frames = []
@@ -459,6 +691,12 @@ class TaskList(TaskCase):
         got = tasks.for_agent(self.juno["id"])
         self.assertTrue(got["your_tasks"][0].startswith(task["id"] + " | offered"))
         self.assertIn("Shift to the new flat", got["owner_tasks"][0])
+        self.assertIn("no answer yet", got["your_open_offers"][0])
+        other = registry.create(name="other", cwd=str(Path(str(self.dir)) / "ergo" / "other"))
+        with self.assertRaises(PermissionError):
+            tasks.dismiss(task["id"], other["id"])
+        tasks.dismiss(task["id"], self.juno["id"])
+        self.assertEqual(tasks.for_agent(self.juno["id"])["your_open_offers"], [], "taken back")
 
     def test_an_alarm_with_a_label_is_his_task_and_a_bare_one_is_not(self):
         from commandcenter import phone
@@ -480,3 +718,53 @@ class TaskList(TaskCase):
         tasks.tick(owed["id"])
         self.assertEqual(tasks.finished()["tasks"][0]["id"], owed["id"])
         self.assertEqual(tasks.reopen(owed["id"])["state"], "owed")
+
+    def test_a_proactive_agents_offer_carries_its_prep_and_calm_holds_the_mode(self):
+        from commandcenter import calm, proactive
+        proactive.save(self.juno["id"], True)
+        task = tasks.offer(self.juno["id"], "Draft the lease reply", "Mail from Sam", "a draft",
+                           prep="Draft written: three lines, agrees to the 12th.")
+        self.assertEqual((task["proactive"], task["prep"][:13]), (True, "Draft written"))
+        calm.save({"on": True})
+        self.assertFalse(proactive.effective(self.juno["id"]))
+        calm.save({"on": False})
+        proactive.save(self.juno["id"], False)
+        self.assertEqual(proactive.state()["agents"], [])
+
+    def test_off_and_calm_refuse_prep_without_creating_an_offer(self):
+        from commandcenter import calm, proactive
+
+        agent = self.juno["id"]
+        args = (agent, "Draft the reply", "Message arrived", "A draft")
+        with self.assertRaises(PermissionError):
+            tasks.offer(*args, prep="Draft body")
+        proactive.save(agent, True)
+        calm.save({"on": True})
+        with self.assertRaises(PermissionError):
+            tasks.offer(*args, prep="Draft body")
+        self.assertEqual(tasks.listing()["tasks"], [])
+        calm.save({"on": False})
+        self.assertTrue(tasks.offer(*args, prep="Draft body")["proactive"])
+
+    def test_a_task_held_for_an_owed_item_shows_only_when_it_is_ticked(self):
+        owed = tasks.add_owed("Signed lease", "Sam", self.juno["id"])
+        held = tasks.add_mine("File the lease", self.juno["id"], brief="alarm hourly",
+                              after=owed["id"])
+        self.assertEqual(held["state"], "held")
+        self.assertNotIn(held["id"], [t["id"] for t in tasks.listing()["tasks"]])
+        self.assertIn("hidden until", " ".join(tasks.for_agent(self.juno["id"])["owner_tasks"]))
+        tasks.tick(owed["id"])
+        now = tasks.get(held["id"])
+        self.assertEqual(now["state"], "mine")
+        self.assertLessEqual(abs(now["due"] - clock.now()), 5)
+        self.assertIn(held["id"], [t["id"] for t in tasks.listing()["tasks"]])
+
+
+class WrongYear(TaskCase):
+    def test_a_new_task_due_over_a_week_ago_is_refused_with_the_year_named(self):
+        # 23 Nov 2026: two agents put 22 Nov in 2025, and the list said "365d" late.
+        a_year_ago = clock.now() - 365 * 86400
+        with self.assertRaisesRegex(ValueError, "Check the year"):
+            tasks.add_mine("Formalise the ESOP mail", by=self.juno["id"], due=a_year_ago)
+        self.assertTrue(tasks.add_mine("Yesterday's call", by=self.juno["id"],
+                                       due=clock.now() - 86400)["id"])

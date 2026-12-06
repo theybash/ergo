@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- The voice call. The WebView takes the microphone through getUserMedia. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- The Camera tile in the chat's plus menu. Capacitor's file chooser asks for it when the
@@ -29,6 +31,8 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- The bubble and its wheel, drawn over other apps. -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- The focus nudge: which app is in front, read on the phone only. -->
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
     <!-- The app installs its own updates, downloaded from the daemon when the build names an update address. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- The daemon's alarms, set in the Clock app. -->
@@ -56,14 +60,53 @@
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="true">
 
+        <receiver android:name=".TasksWidget" android:exported="false" android:label="Ergo Tasks">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="android.intent.action.DATE_CHANGED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_tasks" />
+        </receiver>
+        <receiver android:name=".RecorderWidget" android:exported="false" android:label="Ergo Recorder">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_recorder" />
+        </receiver>
+        <receiver android:name=".OffersWidget" android:exported="false" android:label="Ergo Offers">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_offers" />
+        </receiver>
+        <service android:name=".TaskRows" android:exported="false" android:permission="android.permission.BIND_REMOTEVIEWS" />
+        <service android:name=".WidgetSyncJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service android:name=".WidgetDeliveryJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service android:name=".WidgetRecorder" android:exported="false" android:foregroundServiceType="microphone" />
+        <activity android:name=".WidgetSheet" android:exported="false" android:excludeFromRecents="true"
+            android:taskAffinity=".widgets" android:windowSoftInputMode="adjustResize" android:theme="@style/WidgetSheetTheme" />
+
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
-            android:name=".MainActivity"
+            android:name=".ConsoleActivity"
             android:label="@string/title_activity_main"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize"
-            android:exported="true">
+            android:exported="false" />
 
+        <activity
+            android:name=".LauncherActivity"
+            android:exported="false"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.NoDisplay" />
+
+        <activity-alias
+            android:name=".MainActivity"
+            android:targetActivity=".LauncherActivity"
+            android:label="@string/title_activity_main"
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -71,7 +114,7 @@
             <!-- Long-press the icon: Change address. -->
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
 
-        </activity>
+        </activity-alias>
 
         <!-- The laptop's address: asked on the first run, changed from the error page or the
              icon's long-press shortcut. Exported so the launcher shortcut can open it. -->
@@ -85,6 +128,16 @@
         <!-- the front desk is calling: the screen over the lock screen while an urgent item rings. -->
         <activity
             android:name=".IncomingCall"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:taskAffinity="" />
+
+        <!-- The NativeCall spike's call screen, over the lock screen. Used only with native_call on. -->
+        <activity
+            android:name=".NativeCallScreen"
             android:exported="false"
             android:excludeFromRecents="true"
             android:launchMode="singleInstance"
@@ -114,8 +167,10 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>
+        <receiver android:name=".ReminderDismiss" android:exported="false" />
         <receiver android:name=".AlarmAct" android:exported="false" />
         <service
             android:name=".AlarmService"
@@ -150,6 +205,18 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="A floating bubble over other apps that opens the command center and controls a live voice call." />
         </service>
+
+        <!-- Calls by Firebase push: a ring wakes a sleeping phone at once (CallPush.kt). -->
+        <service
+            android:name=".CallPush"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+        <!-- Firebase only carries the pushes: no analytics and no automatic data collection. -->
+        <meta-data android:name="firebase_analytics_collection_deactivated" android:value="true" />
+        <meta-data android:name="google_analytics_adid_collection_enabled" android:value="false" />
 
         <!-- Every notification the phone receives, sent to the laptop, once the owner turns on
              notification access for Ergo in the system settings. -->

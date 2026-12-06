@@ -26,7 +26,7 @@ def _row(ok, scope=None, off="not set up", on="connected"):
 def snapshot():
     return {
         "telegram": _row(bool(config.TELEGRAM_TOKEN and config.TELEGRAM_OPERATOR), "operator chat"),
-        "gmail": _row(mail.token_file().exists(), mail.FROM or None),
+        "gmail": _row(config.mail_token_file().exists(), mail.FROM),
         "openai-voice": _row(bool(config.OPENAI_KEY), "voice, dictation"),
         "codex": _row(bool(shutil.which(config.CODEX_BIN)), None, "not installed", "installed"),
     }

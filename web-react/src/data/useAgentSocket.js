@@ -39,8 +39,9 @@ const BLANK = {
   asks: [],
   echo: null,
   notes: [],
-  /* Goes up once per settled turn. useHistory watches it and refetches. */
+  /* A settled turn can be announced. A reconnect only needs a read of the record. */
   settledTick: 0,
+  reconnectTick: 0,
   terminalNotices: [],
 }
 
@@ -48,6 +49,8 @@ const OPEN = new Map()
 
 const raf = (fn) =>
   typeof requestAnimationFrame === 'function' ? requestAnimationFrame(fn) : setTimeout(fn, 16)
+
+const NOTE_LIMIT = 20
 
 /* An ask with no question in it is a card with nothing on it. Say so instead of drawing one. */
 const EMPTY_ASK = 'An ask arrived with no question in it.'
@@ -58,6 +61,7 @@ function makeEntry(key, id, opts) {
     sock: null,
     retry: null,
     settleTimer: null,
+    opened: false,
     refs: 0,
     dead: false,
     listeners: new Set(),
@@ -83,7 +87,7 @@ function touch(entry) {
 }
 
 function note(entry, text) {
-  entry.s.notes = [...entry.s.notes, { text, at: Date.now() }]
+  entry.s.notes = [...entry.s.notes.slice(1 - NOTE_LIMIT), { text, at: Date.now() }]
 }
 
 function notice(entry, msg) {
@@ -195,6 +199,9 @@ function connect(entry) {
      * attach, so the state is rebuilt from frames alone. Clearing first is what makes a
      * reconnect correct: a turn that finished while the socket was down would otherwise sit
      * there forever, and an ask answered on a phone would come back as a card. */
+    settleSoon(entry, false)
+    if (entry.opened) entry.s.reconnectTick += 1
+    entry.opened = true
     entry.s.live = ''
     entry.s.said = []
     entry.s.held = null

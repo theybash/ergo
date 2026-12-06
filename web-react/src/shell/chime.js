@@ -1,6 +1,6 @@
 import { inApp, askApp } from './native'
 
-/* The small chime when an agent finishes its turn (The owner, 26 Oct: "a cute message tone ... on
+/* The small chime when an agent finishes its turn ("a cute message tone ... on
    phone and webapp"; he picked the kalimba from four). Config picks it. Inside the Android app
    the phone's own "Agent answered" notification plays the phone's choice, so the page stays quiet
    there and it never rings twice; in a browser the page plays this browser's choice. A browser

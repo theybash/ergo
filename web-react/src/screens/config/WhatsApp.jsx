@@ -11,7 +11,7 @@ import { useEffect, useState } from 'react'
 import {
   fileUrl,
   whatsappStatus, whatsappChats, routeWhatsapp, saveWhatsappSending, whatsappDrafts,
-  sendWhatsappDraft, discardWhatsappDraft,
+  sendWhatsappDraftAsking, discardWhatsappDraft,
 } from '../../data/api'
 import { onWhatsapp } from '../../data/fleetStore'
 
@@ -65,7 +65,7 @@ export function Draft({ d, sending, onDone }) {
   async function act(send) {
     setBusy(true); setError('')
     try {
-      if (send) { await sendWhatsappDraft(d.id, text) } else { await discardWhatsappDraft(d.id) }
+      if (send) { await sendWhatsappDraftAsking(d.id, text) } else { await discardWhatsappDraft(d.id) }
       onDone()
     } catch (e) {
       setError(e.message || 'That did not work.')

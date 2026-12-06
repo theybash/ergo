@@ -78,6 +78,15 @@ class Stream:
         self.acks = {}
         # The reading thread fills both dictionaries and the browser's thread empties them.
         self._lock = threading.Lock()
+        # Messages written that have not had their result yet. A second message typed during a
+        # turn is queued by claude and run after it, and the first result used to set idle for
+        # the whole second turn: everything that waits for an agent to finish read it too early.
+        self.open_turns = 0
+        self.result_count = 0
+        self.last_event = 0.0
+        # Set when the process behind this stream is gone, so a late timer of this stream never
+        # speaks for the engine that replaced it.
+        self.closed = False
 
     # -- outgoing ---------------------------------------------------------------
 
@@ -118,6 +127,50 @@ class Stream:
             return
         self.handle(event)
 
+    def turn_started(self):
+        with self._lock:
+            self.open_turns += 1
+        self._settle()
+
+    def turn_not_started(self):
+        """The message never went, so its turn will not come."""
+        with self._lock:
+            self.open_turns = max(0, self.open_turns - 1)
+        self._settle()
+
+    def _settle(self):
+        """The state from the count as it is now. Never called with _lock held: the state frame
+        runs listeners, and an idle frame delivers held messages through say(), which takes it."""
+        with self._lock:
+            state = "thinking" if self.open_turns else "idle"
+        self.set_state(state)
+
+    # If claude ever answers two queued messages with one result, the count would never reach
+    # nought. So a result that leaves turns open waits this long for the next turn to show itself,
+    # and with no event at all in that time the agent is idle.
+    QUIET_AFTER_RESULT = 20.0
+
+    def _quiet_check(self, since, result_count):
+        """Turns are still open after a result. Quiet since then: none is coming, idle. Events
+        since: look again a full wait after the latest one, until it is quiet or the count drains."""
+        with self._lock:
+            if self.closed or self.open_turns == 0 or self.result_count != result_count:
+                return
+            quiet = self.last_event <= since and not self.asks
+            if quiet:
+                self.open_turns = 0
+            since = self.last_event
+        if quiet:
+            self._settle()
+        else:
+            self._arm_quiet(since, result_count)
+
+    def _arm_quiet(self, since, result_count):
+        timer = threading.Timer(self.QUIET_AFTER_RESULT, self._quiet_check,
+                                args=(since, result_count))
+        timer.daemon = True
+        timer.start()
+
     def handle(self, event):
         """One parsed event.
 
@@ -127,6 +180,8 @@ class Stream:
         chat thinking for ever.
         """
         kind = event.get("type")
+        with self._lock:
+            self.last_event = time.monotonic()
         if kind == "rate_limit_event":
             from . import quota
             quota.seen(event)
@@ -144,7 +199,18 @@ class Stream:
             # file, which the browser refetches on `settled`. So this row is read for nothing.
             pass
         elif kind == "result":
-            self.set_state("idle")
+            queued = event.get("queued_turn_count")
+            with self._lock:
+                self.result_count += 1
+                result_count = self.result_count
+                self.open_turns = max(0, self.open_turns - 1)
+                left = self.open_turns
+                at = self.last_event
+            self._settle()
+            # When Claude reports queued input, it can be quiet while a request starts.
+            # The timeout is for older builds or prompts folded into the completed turn.
+            if left and not queued:
+                self._arm_quiet(at, result_count)
             self.end_live()
             # Claude only waits on an ask inside a turn, so a turn that ended with one still
             # pending ended without it. An interrupt does exactly that. The card has to go, or it
@@ -157,6 +223,10 @@ class Stream:
             self._ask(event)
         elif kind == "control_response":
             self._ack(event)
+        elif kind == "control_cancel_request":
+            rid = event.get("request_id")
+            if self.take_ask(rid) is not None:
+                self.emit({"t": "ask_done", "id": rid})
 
     def _stream(self, ev):
         kind = ev.get("type")
@@ -383,12 +453,18 @@ class ChatEngine:
         """One JSON line on stdin, flushed. Returns whether it went."""
         if not self.alive():
             return False
-        line = json.dumps(obj)
+        pending = memoryview((json.dumps(obj) + "\n").encode())
         with self._writing:
             try:
-                self.proc.stdin.write((line + "\n").encode())
+                while pending:
+                    written = self.proc.stdin.write(pending)
+                    if not written:
+                        return False
+                    pending = pending[written:]
                 self.proc.stdin.flush()
-            except (BrokenPipeError, OSError):
+            except (BrokenPipeError, OSError, ValueError):
+                # ValueError: stdin was closed by terminate() or the reaper between the alive()
+                # check and the write. Uncaught, it skipped the put-back of held messages.
                 return False
         return True
 
@@ -399,14 +475,16 @@ class ChatEngine:
         operator typed. The transcript has it a moment later, and until then the browser is
         shown its own echo frame, which the broker sends before this is called.
         """
-        if not self._write({"type": "user", "message": {
-                "role": "user", "content": [{"type": "text", "text": text}]}}):
-            return False
-        self.last_input = time.time()
         # Thinking starts the moment the message is written, not at the first event. The model
         # takes seconds to say anything at all, and a chat that looks idle for those seconds
-        # reads as a message that was dropped.
-        self.stream.set_state("thinking")
+        # reads as a message that was dropped. Counted before the write, so a result that comes
+        # back at once cannot arrive before its turn was counted.
+        self.stream.turn_started()
+        if not self._write({"type": "user", "message": {
+                "role": "user", "content": [{"type": "text", "text": text}]}}):
+            self.stream.turn_not_started()
+            return False
+        self.last_input = time.time()
         return True
 
     def answer(self, request_id, response):
@@ -422,6 +500,9 @@ class ChatEngine:
         ok = self._write({"type": "control_response", "response": {
             "subtype": "success", "request_id": request_id, "response": response}})
         if not ok:
+            # The ask is gone from the list either way, so its card goes too, or it would sit
+            # there with buttons that reach nobody.
+            self.stream.emit({"t": "ask_done", "id": request_id})
             return False
         # Answered, so every browser watching drops the card, including the one that did not
         # answer it. Two phones on one agent is the normal case here.
@@ -500,6 +581,7 @@ class ChatEngine:
     def _reap(self):
         """The stream ended, so the process has. Called once, from the reading thread."""
         self.exited_at = time.time()
+        self.stream.closed = True
         try:
             self.exit_status = self.proc.wait(timeout=5)
         except Exception:

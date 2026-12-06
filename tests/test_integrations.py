@@ -1,14 +1,15 @@
 """The Integrations screen shows only what the daemon measured."""
 
+from unittest.mock import patch
+
 from commandcenter import config, integrations, mail
 from tests.harness import Case
 
 
 class Integrations(Case):
     def test_a_service_is_connected_only_when_its_setting_is_there(self):
-        real = mail.TOKEN
-        mail.TOKEN = str(self.dir / "no-token.json")
-        self.addCleanup(setattr, mail, "TOKEN", real)
+        token_file = self.dir / "no-token.json"
+        self.enterContext(patch.object(config, "mail_token_file", return_value=token_file))
         self.addCleanup(setattr, config, "OPENAI_KEY", config.OPENAI_KEY)
         config.OPENAI_KEY = ""
         got = integrations.snapshot()
@@ -16,7 +17,7 @@ class Integrations(Case):
             "telegram": "not set up", "gmail": "not set up",
             "openai-voice": "not set up", "codex": "not installed"})
         self.assertIsNone(got["gmail"]["scope"])
-        mail.token_file().write_text("{}")
+        token_file.write_text("{}")
         self.addCleanup(setattr, mail, "FROM", mail.FROM)
         mail.FROM = "owner@example.com"
         config.TELEGRAM_TOKEN, config.TELEGRAM_OPERATOR = "t", "1"

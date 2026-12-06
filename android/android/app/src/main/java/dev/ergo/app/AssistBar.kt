@@ -56,7 +56,6 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -87,7 +86,11 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
 
     private val ctx: Context = context
     private val main = Handler(Looper.getMainLooper())
-    private val io = Executors.newFixedThreadPool(3)
+    // Android makes a new bar for each session, and nothing ends this pool. Fixed threads never
+    // die, so every bar left three idle threads behind for the life of the app. Idle for 30
+    // seconds, a thread now ends; a later task starts a new one.
+    private val io = java.util.concurrent.ThreadPoolExecutor(3, 3, 30, java.util.concurrent.TimeUnit.SECONDS,
+        java.util.concurrent.LinkedBlockingQueue()).apply { allowCoreThreadTimeOut(true) }
     private val dp = ctx.resources.displayMetrics.density
     private val inter = try {
         ResourcesCompat.getFont(ctx, R.font.inter_medium)
@@ -117,6 +120,9 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
     private var chosen: Agent? = null       // his pick, or the agent of the last send in this bar
     private var chosenByHand = false
     private var routeSeq = 0
+    private var barShowing = false
+    private var barGeneration = 0
+    private val threadListener: (AssistThread.State) -> Unit = ::threadAnswered
     private var replySeq = 0
 
     // Views.
@@ -131,6 +137,7 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
     private lateinit var peekSpin: ProgressBar
     private lateinit var peekText: TextView
     private lateinit var peekScroll: ScrollView
+    private var peekShown: String? = null
     private lateinit var list: LinearLayout
     private lateinit var listRows: LinearLayout
     private lateinit var bar: LinearLayout
@@ -165,6 +172,8 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
 
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
+        barShowing = true
+        barGeneration++
         guard {
             window?.window?.let { w ->
                 w.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
@@ -212,14 +221,14 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
             showQuote()
             args?.getString(AssistService.ARG_SHARED)?.let { sharedPicture(it) }
             loadAgents()
-            // The keyboard waits until he taps the box (The owner, 26 Oct: "Keyboard should open up
+            // The keyboard waits until he taps the box ("Keyboard should open up
             // only when I go to type").
             box.clearFocus()
             column.isFocusableInTouchMode = true
             column.requestFocus()
             // The last thread comes back: the answer he left the bar for, or the spinner if the
             // agent is still on it. Typing now continues it with the same agent.
-            AssistThread.listener = { t -> main.post { showThread(t, fresh = true) } }
+            AssistThread.listener = threadListener
             val t = if (locked) null else AssistThread.get(ctx)
             if (t != null) {
                 showThread(t, fresh = false)
@@ -260,7 +269,7 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
     }
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
-        if (sharedPic) return
+        if (!barShowing || sharedPic) return
         shot = screenshot
         if (screenshot != null) readWords(screenshot)
         if (screenshot != null) io.execute {
@@ -275,15 +284,39 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
         }
     }
 
-    override fun onHide() {
-        AssistThread.listener = null
-        guard {
-            // Closed while recording: the mic stops, and the words so far stay as the draft.
-            live?.let { it.cancel(); memoEnd() }
-            dictateStop()
-            prefs.edit().putString("draft", box.text.toString()).putLong("draftAt", System.currentTimeMillis()).apply()
+    private fun threadAnswered(thread: AssistThread.State) {
+        main.post {
+            if (barShowing && AssistThread.listener === threadListener) showThread(thread, fresh = true)
         }
+    }
+
+    private fun releaseBar() {
+        val saveDraft = barShowing
+        barShowing = false
+        if (AssistThread.listener === threadListener) AssistThread.listener = null
+        main.removeCallbacks(routeRun)
+        routeSeq++
+        shot = null
+        if (::shotBtn.isInitialized) shotBtn.pic = null
+        frost.clear()
+        guard {
+            live?.let { it.cancel(); memoEnd() }
+            if (::mic.isInitialized) dictateStop()
+            if (saveDraft && ::box.isInitialized) {
+                prefs.edit().putString("draft", box.text.toString()).putLong("draftAt", System.currentTimeMillis()).apply()
+            }
+        }
+    }
+
+    override fun onHide() {
+        releaseBar()
         super.onHide()
+    }
+
+    override fun onDestroy() {
+        releaseBar()
+        io.shutdown()
+        super.onDestroy()
     }
 
     override fun onBackPressed() {
@@ -363,8 +396,10 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
             addView(peekAsk, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = px(4); rightMargin = px(8) })
             peekScroll = ScrollView(ctx).apply {
                 addView(peekText)
-                isVerticalScrollBarEnabled = false
+                isVerticalScrollBarEnabled = true
+                isScrollbarFadingEnabled = true
             }
+            peekText.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> clearOfMic() }
             addView(peekScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = px(8); rightMargin = px(8) })
             visibility = View.GONE
             setOnClickListener { openChat() }
@@ -372,7 +407,7 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
         }
         column.addView(peek, spaced())
 
-        // The screen button, left of the mic (The owner, 26 Oct). Added, it shows a small copy of
+        // The screen button, left of the mic. Added, it shows a small copy of
         // the screen with a mint edge.
         shotBtn = IconView(ctx, IconView.IMAGE).apply {
             setOnClickListener { toggleScreen() }
@@ -491,7 +526,7 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
         root.addView(fan, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
         // The dictaphone: a mic on the right edge, just left of the power button, so the thumb
-        // that held power slides straight onto it (The owner, 26 Oct). Hold it and it records at
+        // that held power slides straight onto it. Hold it and it records at
         // once. Slide left to throw it away, down to send it for Jev to route, up to put the
         // words in the box. Let go anywhere else and it keeps recording, for as long as he
         // talks, with the three keys left on screen to tap.
@@ -545,19 +580,22 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
     }
 
     /* A long answer made the card tall enough that its top, and the x on it, sat under the edge
-       mic (The owner, 31 Oct: "I can't see x to close agent window because of mic"). The card's top
-       stays below the mic; the answer scrolls inside it instead. */
+       mic. The answer grows to fit the space below the mic, then scrolls inside the card. */
     private fun clearOfMic() {
-        if (peek.visibility != View.VISIBLE || root.height == 0) return
+        if (peek.visibility != View.VISIBLE || root.height == 0 || peek.height == 0) return
         val at = IntArray(2)
         val base = IntArray(2)
         peek.getLocationInWindow(at)
         root.getLocationInWindow(base)
+        // Where the card ends, without the rise it animates in with.
+        val bottom = at[1] - base[1] - peek.translationY.roundToInt() + peek.height
         val micBottom = (root.height * POWER_Y).roundToInt() + px(EDGE_MIC) / 2 + px(8)
-        val over = micBottom - (at[1] - base[1])
-        if (over <= 0) return
+        val fixed = peek.height - peekScroll.height
+        val room = (bottom - micBottom - fixed).coerceAtLeast(px(72))
+        val content = peekText.height
+        if (content == 0) return
+        val want = min(content, room)
         val lp = peekScroll.layoutParams
-        val want = (peekScroll.height - over).coerceAtLeast(px(72))
         if (lp.height == want) return
         lp.height = want
         main.post { peekScroll.layoutParams = lp }
@@ -661,7 +699,7 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
     private fun ownScreen() = pkg == ctx.packageName && !sharedPic
 
     /* The words on the screen for Jev and the agent: what the app handed over, and when that is
-       thin, the words read off the screenshot as well (The owner, 26 Oct: Jev should judge by the
+       thin, the words read off the screenshot as well (Jev should judge by the
        screenshot too). */
     private fun screenWords(): String? {
         val given = screenText
@@ -797,6 +835,7 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
 
     /* A picture shared to Ergo rides along as the screen does. */
     private fun sharedPicture(uri: String) {
+        val generation = barGeneration
         io.execute {
             val b = try {
                 ctx.contentResolver.openInputStream(android.net.Uri.parse(uri))?.use { BitmapFactory.decodeStream(it) }
@@ -805,7 +844,7 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
                 null
             }
             main.post {
-                if (b != null) {
+                if (b != null && barShowing && generation == barGeneration) {
                     shot = b
                     screenAdded = true
                     readWords(b)
@@ -862,14 +901,16 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
         val seq = ++routeSeq
         io.execute {
             val got = try {
-                // With the screen added, Jev reads the page too (The owner, 26 Oct: "let jev infer
+                // With the screen added, Jev reads the page too ("let jev infer
                 // from context and decide").
                 val ask = JSONObject().put("text", words).put("app", app ?: JSONObject.NULL)
                 if (screenAdded) {
                     url?.let { ask.put("url", it) }
-                    screenWords()?.let { ask.put("screen_text", it.take(JEV_SCREEN_CHARS)) }
+                    val wordsOnScreen = screenWords()
+                    wordsOnScreen?.let { ask.put("screen_text", it.take(JEV_SCREEN_CHARS)) }
+                    if (wordsOnScreen.isNullOrBlank()) screenJpeg()?.let { ask.put("screenshot", it) }
                 }
-                val o = call("POST", "/api/assist/route", ask, 5000)
+                val o = call("POST", "/api/assist/route", ask, if (ask.has("screenshot")) 65_000 else 5000)
                 Agent(o.getString("agent"), o.optString("name", o.getString("agent")))
             } catch (e: Throwable) {
                 Log.i(TAG, "no route: $e")
@@ -1072,6 +1113,15 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
     }
 
     private fun sendNow() {
+        // Send while the mic is on: the mic stops, its last words land, then it all goes
+        //.
+        live?.let { m ->
+            if (SystemClock.elapsedRealtime() - m.startedAt >= MEMO_MIN_MS && m.peak >= SILENT) {
+                memoFinish(false)
+                return
+            }
+            memoCancel()
+        }
         val typed = box.text.toString().trim()
         // Text he selected or shared on purpose always goes with the message.
         val q = argQuote
@@ -1086,7 +1136,7 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
         hideKeyboard()
         io.execute {
             val r = try {
-                Result(call("POST", "/api/assist/send", o, 20_000), null)
+                Result(call("POST", "/api/assist/send", o, if (o.has("screenshot")) 65_000 else 20_000), null)
             } catch (e: Offline) {
                 Result(null, "The laptop seems to be offline")
             } catch (e: Throwable) {
@@ -1151,12 +1201,12 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
             peekText.setTextColor(DIM)
         } else {
             peekSpin.visibility = View.GONE
-            val changed = peekText.text.toString() != t.answer
-            peekText.text = t.answer
+            val changed = peekShown != t.answer
+            peekShown = t.answer
+            peekText.text = Md.spans(t.answer)
             peekText.setTextColor(INK)
-            peekText.maxLines = 12
             // A new answer measures afresh; clearOfMic trims it again if it is too tall.
-            if (changed) peekScroll.layoutParams = peekScroll.layoutParams.apply { height = ViewGroup.LayoutParams.WRAP_CONTENT }
+            if (changed) peekScroll.scrollTo(0, 0)
             AssistThread.markRead(ctx)
             if (fresh) peek.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         }
@@ -1185,8 +1235,8 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
     private fun openChat() {
         val a = chosen ?: return
         try {
-            val i = Intent(ctx, MainActivity::class.java)
-                .putExtra(MainActivity.EXTRA_GO, "chat:" + a.id)
+            val i = Intent(ctx, ConsoleActivity::class.java)
+                .putExtra(ConsoleActivity.EXTRA_GO, "chat:" + a.id)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             startAssistantActivity(i)
         } catch (e: Throwable) {
@@ -1270,7 +1320,7 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
         val took = SystemClock.elapsedRealtime() - m.startedAt
         memoEnd()
         // Jev's last pick was made before he spoke, from the screen alone. The words decide now,
-        // unless he picked the agent himself (The owner, 26 Oct: "What should I do about the master agent?"
+        // unless he picked the agent himself ("What should I do about the master agent?"
         // went to the assistant on that stale pick).
         if (!chosenByHand) { chosen = null; jev = null; showFace(null) }
         if (took < MEMO_MIN_MS || m.peak < SILENT) {
@@ -1324,7 +1374,13 @@ class AssistBar(context: Context) : VoiceInteractionSession(context) {
                 val text = got.getOrNull()
                 when {
                     text == null -> say(got.exceptionOrNull()?.message, ROSE)
-                    !toBox -> { say("Memo sent"); main.postDelayed({ hide() }, 700) }
+                    // The memo went whole, so the half-heard words in the box went with it. Clear
+                    // them and the saved draft, or the bar reopens with what he already sent
+                    //.
+                    !toBox -> {
+                        box.setText(""); prefs.edit().remove("draft").apply()
+                        say("Memo sent"); main.postDelayed({ hide() }, 700)
+                    }
                     text.isBlank() -> say("Nothing heard")
                     else -> { say(null); showLive(text); routeSoon(0) }
                 }

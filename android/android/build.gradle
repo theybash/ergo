@@ -8,6 +8,8 @@ buildscript {
     dependencies {
         classpath 'com.android.tools.build:gradle:8.13.0'
         classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.2.21'
+        // Firebase push, so a call rings a sleeping phone at once (app/build.gradle).
+        classpath 'com.google.gms:google-services:4.4.4'
     }
 }
 

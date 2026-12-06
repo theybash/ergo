@@ -23,6 +23,12 @@ class Creating(Case):
         rec = registry.create(name="box", cwd=str(self.dir))
         self.assertEqual(len(rec["session_id"].split("-")), 5)
 
+    def test_reasoning_effort_takes_only_claude_codes_levels(self):
+        rec = registry.create(name="box", cwd=str(self.dir))
+        self.assertEqual(registry.update(rec["id"], effort="high")["effort"], "high")
+        with self.assertRaises(ValueError):
+            registry.update(rec["id"], effort="extreme")
+
     def test_there_can_be_only_one_master(self):
         registry.create(name="one", cwd=str(self.dir), role="master")
         with self.assertRaises(ValueError):

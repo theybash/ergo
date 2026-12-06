@@ -44,7 +44,7 @@ function bare(s) {
   return out
 }
 
-function hasMark(s) { return Object.keys(s).some(isMark) }
+function topMark(s) { return Object.keys(s).filter(isMark).at(-1) }
 
 function drain() {
   while (backs === 0 && waiting.length) { waiting.shift()() }
@@ -115,23 +115,22 @@ export function go(screen, hash, replace) {
 export function popped() {
   const s = state()
   // Layers whose entry is no longer the one in front were taken off by this back.
-  stacked.forEach(function (mark) {
-    if (!s[mark]) {
-      stacked.delete(mark)
-      if (wanted.has(mark)) {
-        wanted.delete(mark)
-        const fn = goneFns.get(mark)
-        if (fn) { fn() }
-      }
-    }
-  })
+  for (const mark of [...stacked].reverse()) {
+    if (s[mark]) { continue }
+    stacked.delete(mark)
+    wanted.delete(mark)
+    const fn = goneFns.get(mark)
+    goneFns.delete(mark)
+    if (fn) { fn() }
+  }
   if (backs > 0) {
     backs -= 1
     if (backs === 0) { window.clearTimeout(waitTimer) }
   }
   // An entry left by a layer that has closed since. Back over it at once, so one back is one
   // level; a forward onto it steps back too, which is the lesser surprise.
-  if (hasMark(s) && !Object.keys(s).some(function (k) { return isMark(k) && stacked.has(k) })) {
+  const top = topMark(s)
+  if (top && !stacked.has(top)) {
     stepBack()
     return
   }
@@ -145,7 +144,10 @@ function pushMark(mark, onGone) {
   inLine(function () {
     if (!wanted.has(mark)) { return }
     try {
-      window.history.pushState({ ...bare(state()), [mark]: Date.now() }, '')
+      // A layer keeps the markers beneath it so Back can close only the layers it took off.
+      const next = { ...state() }
+      delete next[mark]
+      window.history.pushState({ ...next, [mark]: Date.now() }, '')
       stacked.add(mark)
     } catch {
       // No entry. The layer still has its own close.
@@ -159,7 +161,7 @@ function dropMark(mark) {
   inLine(function () {
     if (!stacked.has(mark)) { return }
     // Only when it is the entry in front. Under another layer it stays, and back skips it later.
-    if (state()[mark]) {
+    if (topMark(state()) === mark) {
       stacked.delete(mark)
       stepBack()
     } else {

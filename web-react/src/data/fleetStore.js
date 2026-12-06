@@ -19,8 +19,10 @@ let version = -1
 let connected = false
 let failed = null
 let es = null
+let latestRead = 0
 let healthWanted = 0
 let inboxChange = null
+let framePending = false
 const listeners = new Set()
 /* The task cards ride on the same stream. Each change is the card itself; null means the stream
  * opened again, so whatever was missed while it was down is read once. */
@@ -33,6 +35,14 @@ function tellTasks(change) {
 export function onTasks(fn) {
   taskListeners.add(fn)
   return () => { taskListeners.delete(fn) }
+}
+
+/* A task reply's id, or null after a reconnect so the board can read missed replies. */
+const repliedListeners = new Set()
+
+export function onReplied(fn) {
+  repliedListeners.add(fn)
+  return () => { repliedListeners.delete(fn) }
 }
 
 /* The WhatsApp bridge's status rides on the same stream, pushed when the bridge changes it: a new
@@ -52,7 +62,7 @@ export function onMail(fn) {
   return () => { mailListeners.delete(fn) }
 }
 
-/* A feed post, new or newly marked, pushed whole on the same stream. The feed's store listens. */
+/* A new or changed post, or null after a reconnect so the feed can read what it missed. */
 const postListeners = new Set()
 
 export function onPosts(fn) {
@@ -60,13 +70,44 @@ export function onPosts(fn) {
   return () => { postListeners.delete(fn) }
 }
 
+/* A thread opened, moved on or closed in an agent's chat, pushed whole on the tasks topic. */
+const threadListeners = new Set()
+
+export function onThreads(fn) {
+  threadListeners.add(fn)
+  return () => { threadListeners.delete(fn) }
+}
+
+const handoffListeners = new Set()
+
+export function onHandoff(fn) {
+  handoffListeners.add(fn)
+  return () => { handoffListeners.delete(fn) }
+}
+
+const threadSignalListeners = new Set()
+
+export function onThreadSignals(fn) {
+  threadSignalListeners.add(fn)
+  return () => { threadSignalListeners.delete(fn) }
+}
+
 function tell() {
   for (const fn of listeners) fn()
 }
 
-function set(next) {
+function set(next, batch = false) {
   snap = next
-  tell()
+  if (!batch || typeof requestAnimationFrame !== 'function') {
+    tell()
+    return
+  }
+  if (framePending) return
+  framePending = true
+  requestAnimationFrame(() => {
+    framePending = false
+    tell()
+  })
 }
 
 /* A list of records, merged by id: null removes one, fields replace only themselves, and a new
@@ -95,7 +136,7 @@ function applyDiff(d) {
   if (d.agents || d.agents_order) next.agents = merge(snap.agents, d.agents, d.agents_order)
   if (d.jobs || d.jobs_order) next.jobs = merge(snap.jobs, d.jobs, d.jobs_order)
   for (const k of ['hidden', 'cords', 'limits', 'inbox']) if (k in d) next[k] = d[k]
-  set(next)
+  set(next, true)
 }
 
 function parse(ev) {
@@ -104,16 +145,27 @@ function parse(ev) {
 
 function open() {
   if (es) es.close()
+  connected = false
+  latestRead += 1
   const topics = ['state', 'inbox', 'tasks', 'whatsapp', 'posts', 'mail'].concat(healthWanted > 0 ? ['health'] : [])
-  es = new EventSource(eventsUrl() + '?topics=' + topics.join(','))
+  const stream = new EventSource(eventsUrl() + '?topics=' + topics.join(','))
+  es = stream
   es.addEventListener('full', (ev) => {
     const s = parse(ev)
     if (!s) return
+    const reconnect = version >= 0
     version = typeof s.v === 'number' ? s.v : -1
     connected = true
     failed = null
     set({ ...EMPTY, ...s, health: s.health || snap.health })
     tellTasks(null)
+    if (reconnect) {
+      for (const fn of postListeners) fn(null)
+      for (const fn of repliedListeners) fn(null)
+    }
+    for (const fn of threadListeners) fn(null)
+    for (const fn of handoffListeners) fn(null)
+    for (const fn of threadSignalListeners) fn(null)
   })
   es.addEventListener('state', (ev) => {
     const d = parse(ev)
@@ -127,9 +179,15 @@ function open() {
     inboxChange = { event: d.event, id: d.id, by: d.by }
     set(d.summary ? { ...snap, inbox: d.summary } : { ...snap })
   })
+  es.addEventListener('reminders', () => tellTasks(null))
   es.addEventListener('tasks', (ev) => {
     const d = parse(ev)
+    if (d && d.event === 'replied') { for (const fn of repliedListeners) fn(d.task && d.task.id); return }
     if (d && d.task) tellTasks(d.task)
+  })
+  es.addEventListener('threads', (ev) => {
+    const d = parse(ev)
+    if (d && d.thread) for (const fn of threadListeners) fn(d)
   })
   es.addEventListener('whatsapp', (ev) => {
     const d = parse(ev)
@@ -143,29 +201,37 @@ function open() {
     const d = parse(ev)
     if (d && d.post) for (const fn of postListeners) fn(d.post)
   })
+  es.addEventListener('handoff', (ev) => {
+    const d = parse(ev)
+    if (d && d.agent) for (const fn of handoffListeners) fn(d.agent)
+  })
+  es.addEventListener('thread-signals', (ev) => {
+    const d = parse(ev)
+    if (d) for (const fn of threadSignalListeners) fn(d.agent || null)
+  })
   es.addEventListener('health', (ev) => {
     const h = parse(ev)
-    if (h) set({ ...snap, health: h })
+    if (h) set({ ...snap, health: h }, true)
   })
   /* A daemon from before the feed ignores the topics, sends no whole state, and pings instead.
    * Then the page works the old way: one fetch now and one per ping. */
   let old = null
   const legacy = () => {
-    if (version >= 0) return
+    if (stream !== es || version >= 0) return
     clearTimeout(old)
-    old = setTimeout(() => fetchState().then((s) => { if (version < 0) set({ ...EMPTY, ...s }) }, () => {}), 150)
+    old = setTimeout(() => {
+      if (stream === es && version < 0) refresh().catch(() => {})
+    }, 150)
   }
   es.addEventListener('open', () => { if (version < 0) setTimeout(legacy, 1500) })
   for (const k of ['agents', 'cords', 'jobs']) es.addEventListener(k, legacy)
   /* EventSource reconnects on its own, and the daemon sends the whole state again when it does.
    * A page that never got a first state says why, from one plain request. */
   es.onerror = () => {
+    if (stream !== es) return
     connected = false
     if (version >= 0) return
-    fetchState().then(
-      (s) => { if (version < 0) { failed = null; set({ ...EMPTY, ...s }) } },
-      (e) => { failed = e.message; tell() },
-    )
+    refresh(true).catch(() => {})
   }
 }
 
@@ -197,8 +263,22 @@ export function lastInboxChange() {
 
 /* Asked for after an action, out of habit. While the stream is up it already carries the change,
  * so this fetches only when it is down. */
-export async function refresh() {
+export async function refresh(reportError = false) {
   if (connected) return
-  const s = await fetchState()
-  set({ ...EMPTY, ...s })
+  const ticket = ++latestRead
+  const before = snap
+  const stillCurrent = () => !connected && ticket === latestRead && before === snap
+  try {
+    const s = await fetchState()
+    if (stillCurrent()) {
+      failed = null
+      set({ ...EMPTY, ...s })
+    }
+  } catch (e) {
+    if (reportError && stillCurrent()) {
+      failed = e.message
+      tell()
+    }
+    throw e
+  }
 }

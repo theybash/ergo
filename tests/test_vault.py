@@ -193,9 +193,21 @@ class SaveWhatHeTyped(Case):
     def test_a_two_step_login_pairs_the_user_name_with_the_password(self):
         b = self.open()
         browsers.control("job-search", True)
-        browsers._captured(b, {"origin": f"http://127.0.0.1:{self.port}", "user": "first@step.com", "pw": ""})
+        browsers._captured(b, {"origin": f"http://127.0.0.1:{self.port}", "user": "first@example.org", "pw": ""})
         browsers._captured(b, {"origin": f"http://127.0.0.1:{self.port}", "user": "", "pw": "second-step"})
-        self.assertEqual(self.told[-1]["user"], "first@step.com")
+        self.assertEqual(self.told[-1]["user"], "first@example.org")
+
+    def test_a_page_cannot_claim_another_site_for_a_login(self):
+        """9 Nov 2026: the page's own script named the site, so it could say accounts.google.com."""
+        b = self.open()
+        browsers.control("job-search", True)
+        b.page("Runtime.evaluate", {"expression": "window.__ergoLogin(JSON.stringify({origin:"
+               "'https://accounts.google.com',user:'me@example.com',pw:'from-the-page'}))"})
+        for _ in range(40):
+            if self.told:
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.told[-1]["site"], "127.0.0.1")
 
     def test_a_form_the_agent_fills_is_never_offered(self):
         self.open()
@@ -211,3 +223,106 @@ class SaveWhatHeTyped(Case):
         self.assertEqual(browsers.answer_offer("job-search", False), {"saved": False})
         self.assertEqual(browsers.answer_offer("job-search", True), {"saved": False})
         self.assertEqual(vault.listing("personal"), [])
+
+
+class TwoStepLogin(unittest.TestCase):
+    def test_snapshot_hides_a_vault_field_when_the_page_shows_it_as_text(self):
+        from unittest.mock import patch
+
+        b = browsers.Browser("job-search")
+        b.active = "tab"
+        b.sessions["tab"] = "session"
+        box = {"role": {"value": "textbox"}, "name": {"value": "Passphrase"},
+               "value": {"value": "test-only"}, "backendDOMNodeId": 1}
+        with (patch.object(b, "send", return_value={"node": {"backendNodeId": 1}}),
+              patch.object(b, "page", side_effect=[{"nodes": [box]},
+                                                  {"result": {"value": ["https://example.com", "Test"]}}])):
+            b.protect_field("object")
+            self.assertIn('value="(hidden)"', b.snapshot()["elements"])
+
+    def test_an_empty_user_name_field_on_the_password_page_gets_the_user_name(self):
+        """9 Nov 2026: the password page skipped the user name even when its field was empty. The
+        page only reports a user name field when it is empty, so it is typed again."""
+        got, typed = self.login_through([{"user": True}, {"pw": True, "user": True}, {}])
+        self.assertEqual(got["filled"], ["user", "password"])
+        self.assertEqual(typed, ["me@example.com", "me@example.com", "pw"])
+
+    def test_the_same_login_challenge_does_not_repeat_the_saved_password(self):
+        got, typed = self.login_through([{"pw": True}, {"pw": True}],
+                                       landing=["https://example.com/", "", True])
+        self.assertEqual(typed, ["pw"])
+        self.assertEqual(got["filled"], ["password"])
+        self.assertTrue(got["still_asking_for_a_password"])
+
+    def test_the_page_after_the_password_gets_no_user_name(self):
+        """9 Nov 2026: after a one-page login, a bank's dashboard with an empty "Member ID" box
+        got the user name typed into it, and Enter pressed."""
+        got, typed = self.login_through([{"pw": True, "user": True}, {"user": True}, {}])
+        self.assertEqual(got["filled"], ["password"])
+        self.assertEqual(typed, ["me@example.com", "pw"])
+
+    def test_the_agent_cannot_move_the_page_while_a_login_is_typed(self):
+        """9 Nov 2026 audit: while the daemon typed a password, the agent could switch tabs or open
+        another page, and the rest of the password went to another site."""
+        self.addCleanup(setattr, browsers, "STEP_WAIT", getattr(browsers, "STEP_WAIT", None))
+        browsers.STEP_WAIT = 0.2
+        refused = []
+
+        def meanwhile():
+            try:
+                browsers.run("job-search", "tabs", {})
+            except RuntimeError as exc:
+                refused.append(str(exc))
+        got, typed = self.login_through([{"pw": True}, {}], on_type=meanwhile)
+        self.assertEqual(typed, ["pw"])
+        self.assertIn("a login is being typed", " ".join(refused))
+
+    def test_the_login_receipt_omits_a_secret_in_browser_metadata(self):
+        got, typed = self.login_through([{"pw": True}, {}],
+                                       landing=["https://example.com/%70%77", "Form pw", False])
+        self.assertEqual(typed, ["pw"])
+        self.assertEqual((got["url"], got["title"]), ("", ""))
+
+    def login_through(self, fields, on_type=None, landing=None):
+        typed = []
+        pages = iter(fields)
+
+        class Page:
+            control, refs, ref_page = False, {}, None
+
+            def page(self, method, params=None, timeout=None):
+                expr = (params or {}).get("expression") or ""
+                if expr == vault.FIELDS:
+                    return {"result": {"value": next(pages)}}
+                if expr.startswith("document.querySelector("):
+                    return {"result": {"objectId": expr}}
+                if expr == "location.href":
+                    return {"result": {"value": "https://example.com/login"}}
+                return {"result": {"value": landing or ["https://example.com/", "", False]}}
+
+            def protect_field(self, object_id):
+                pass
+
+            def type_text(self, text):
+                if on_type:
+                    t = threading.Thread(target=on_type)
+                    t.start()
+                    t.join()
+                typed.append(text)
+
+            def mine(self):
+                return []
+
+            def key(self, combo):
+                pass
+
+            def wait_load(self, since, timeout=None):
+                return True
+        fake = {"url": "https://example.com/login", "user": "me@example.com", "password": "pw",
+                "totp": ""}
+        for mod, name, value in ((vault, "_secret", lambda agent, title: fake),
+                                 (browsers, "get", lambda agent, start=True: Page()),
+                                 (vault.time, "sleep", lambda s: None)):
+            self.addCleanup(setattr, mod, name, getattr(mod, name))
+            setattr(mod, name, value)
+        return vault.login("job-search", "Test"), typed

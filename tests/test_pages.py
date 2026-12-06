@@ -62,3 +62,18 @@ class Pages(Case):
         self.write("box", "view.js")
         self.assertIsNone(config.page_file("box", "../../../etc/passwd"))
         self.assertIsNotNone(config.page_file("box", "view"))
+
+
+class Genui(Case):
+    def test_an_agents_own_element_wins_over_the_shared_one(self):
+        # genui is like a folder, agents can make elems.
+        own, shared = config.genui_dirs("box")
+        for d, body in ((own, "own"), (shared, "shared")):
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "bill.js").write_text(body)
+        (shared / "flight.js").write_text("x")
+        (shared / "../escape.js").write_text("x")
+        self.assertEqual(config.genui_file("box", "bill").read_text(), "own")
+        self.assertEqual(config.genui_list("box"), {"bill": "own", "flight": "shared"})
+        self.assertIsNone(config.genui_file("box", "../escape"))
+        self.assertIsNone(config.genui_file("box", "nothing"))

@@ -7,11 +7,19 @@
    notification asked for, as a `ccnative` window event: open a call, show the typed box, go to
    a screen, mute, pause, hang up. */
 
+// Android allows up to eight seconds for a location fix.
+const REPLY_WAIT = 12000
+
 function bridge() {
-  const cap = window.Capacitor
-  if (!cap || !cap.isNativePlatform || !cap.isNativePlatform()) { return null }
-  const headers = cap.PluginHeaders || []
-  return headers.some(function (p) { return p.name === 'CCNative' }) ? cap : null
+  try {
+    const cap = globalThis.window?.Capacitor
+    if (typeof cap?.nativePromise !== 'function' || !cap.isNativePlatform?.()) { return null }
+    const headers = cap.PluginHeaders
+    return Array.isArray(headers) && headers.some(function (p) { return p?.name === 'CCNative' })
+      ? cap : null
+  } catch {
+    return null
+  }
 }
 
 /* True inside the Android app. */
@@ -35,11 +43,27 @@ export function tellApp(method, data) {
 export async function askApp(method, data) {
   const cap = bridge()
   if (!cap) { return null }
+  let timer
   try {
-    return await cap.nativePromise('CCNative', method, data || {})
+    const reply = cap.nativePromise('CCNative', method, data || {})
+    const timeout = new Promise(function (resolve) {
+      timer = setTimeout(function () { resolve(null) }, REPLY_WAIT)
+    })
+    return await Promise.race([reply, timeout])
   } catch {
     return null
+  } finally {
+    clearTimeout(timer)
   }
+}
+
+export async function floatAgent(agent) {
+  const reply = await askApp('float', { agent: agent.id, name: agent.name })
+  if (reply?.ok) { return }
+  if (reply?.why === 'overlay') {
+    throw new Error('Turn on "Display over other apps" for Ergo in Android settings.')
+  }
+  throw new Error('Ergo did not confirm Float.')
 }
 
 /* Hear what the app asks for. The flag tells the app that a console is up to hear it, so it

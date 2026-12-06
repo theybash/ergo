@@ -111,6 +111,13 @@ class Overlay(private val service: CommandService) {
         target = null
     }
 
+    fun destroy() {
+        hide()
+        voice.destroy()
+        main.removeCallbacksAndMessages(null)
+        io.shutdownNow()
+    }
+
     private fun safeRemove(v: View) {
         try {
             if (v.parent != null) wm.removeView(v)
@@ -472,6 +479,7 @@ class Overlay(private val service: CommandService) {
     /* Something in the wheel threw. It goes at once, and the bubble comes back. */
     private fun fault(view: WheelView, e: Throwable) {
         Log.e(TAG, "the wheel failed, removing its window", e)
+        if (wheel === view || leaving === view) voice.cancel()
         if (wheel === view) wheel = null
         if (leaving === view) leaving = null
         // Posted, so the window never goes in the middle of its own draw or touch.
@@ -482,8 +490,8 @@ class Overlay(private val service: CommandService) {
     /* Takes a wheel's window away at once, and shows the real bubble again. It is safe to call
        more than once, and it never throws. */
     private fun drop(view: WheelView) {
-        // A voice note never keeps recording once its window goes.
-        voice.cancel()
+        // A delayed teardown of the previous wheel must leave the current wheel's mic alone.
+        if (wheel === view || leaving === view) voice.cancel()
         if (leaving === view) leaving = null
         if (wheel === view) wheel = null
         if (wheel == null && leaving == null) {

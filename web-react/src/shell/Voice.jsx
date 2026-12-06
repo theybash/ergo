@@ -447,6 +447,9 @@ export default function Voice({ onClose, keys, minimised, onMinimise, onRestore,
       if (msg.do === 'hangup') { end('hangup') }
       if (msg.do === 'mute') { fromApp.current.toggleMute() }
       if (msg.do === 'pause') { fromApp.current.togglePause() }
+      if (msg.do === 'return-call' && fromApp.current.minimised && fromApp.current.onRestore) {
+        fromApp.current.onRestore()
+      }
       if (msg.do === 'keys') {
         setBoxOpen(true)
         if (fromApp.current.minimised && fromApp.current.onRestore) { fromApp.current.onRestore() }

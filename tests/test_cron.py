@@ -12,6 +12,7 @@
 import threading
 import time
 from datetime import datetime
+from unittest.mock import patch
 
 from commandcenter import clock, config, cron, status, telegram
 from tests.harness import NINE_AM, Case
@@ -58,6 +59,10 @@ class Schedule(Case):
         job = cron._blank(id="aa11", at="03:00")
         since = datetime(2026, 8, 16, 3, 0, 30).timestamp()
         self.assertEqual(cron._due_between(job, since, NINE_AM), 3)
+
+    def test_interval_miss_count_uses_the_jobs_clock_after_each_restart(self):
+        job = cron._blank(every=3600, created=NINE_AM)
+        self.assertEqual(cron._due_between(job, NINE_AM + 1800, NINE_AM + 4500), 1)
 
     def test_a_run_just_before_its_own_jittered_boundary_is_not_missed(self):
         """The false alarm that would have gone out at nine about a job that ran at three."""
@@ -115,6 +120,22 @@ class Adding(Case):
         with self.assertRaises(ValueError):
             cron.add("box", "a thing", every=30)
 
+    def test_an_invalid_interval_edit_preserves_the_schedule(self):
+        self.agent("box")
+        made = cron.add("box", "a thing", every=600)
+        for value in (0, -60, "NaN", "Infinity", []):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                cron.update(made["id"], every=value)
+        self.assertEqual(cron.get(made["id"]), made)
+
+    def test_an_interval_outside_the_calendar_preserves_the_schedule(self):
+        self.agent("box")
+        made = cron.add("box", "a thing", every=600)
+
+        with self.assertRaises(ValueError):
+            cron.update(made["id"], every=1e308)
+        self.assertEqual(cron.get(made["id"]), made)
+
     def test_a_job_survives_a_reload(self):
         self.agent("box")
         made = cron.add("box", "check the pipeline", at="07:00")
@@ -132,6 +153,46 @@ class Adding(Case):
 
 
 class Running(Case):
+    def test_a_run_waiting_for_a_slot_is_saved_for_restart_recovery(self):
+        import json
+
+        self.agent("box")
+        self.fleet()
+        job = cron.add("box", "check the status", at="07:00")
+        observed = []
+
+        def wait_for_slot():
+            observed.append(json.loads(config.STATUS_FILE.read_text())["running_jobs"])
+
+        with patch.object(cron, "_slots") as slots:
+            slots.__enter__.side_effect = wait_for_slot
+            cron._run(job["id"])
+        self.assertEqual(observed[0][job["id"]]["agent"], "box")
+        self.assertEqual(status.jobs_interrupted(), {})
+
+    def test_continuity_jobs_for_one_agent_do_not_share_a_wake(self):
+        self.agent("box")
+        fleet = self.fleet(delay=0.2)
+        jobs = [
+            cron.add("box", "check the status", in_minutes=1),
+            cron.add("box", "read the result", in_minutes=1),
+        ]
+        ready = threading.Barrier(3)
+
+        def run(job_id):
+            ready.wait(timeout=5)
+            cron._run(job_id)
+
+        threads = [threading.Thread(target=run, args=(job["id"],)) for job in jobs]
+        for thread in threads:
+            thread.start()
+        ready.wait(timeout=5)
+        for thread in threads:
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(fleet.peak, 1)
+        self.assertEqual(fleet.slept, ["box", "box"])
+
     def test_a_job_wakes_a_sleeping_agent_and_puts_it_back(self):
         """Answer 41, and the detail nobody wrote down until the grill: it goes back to sleep."""
         self.agent("box")
@@ -142,6 +203,17 @@ class Running(Case):
         self.assertEqual(fleet.woken, ["box"])
         self.assertEqual(fleet.slept, ["box"], "a 3am job would hold 600 MB until morning")
         self.assertEqual(cron.get(made["id"])["last_outcome"], "succeeded")
+
+    def test_the_job_list_says_which_job_is_running_now(self):
+        """9 Nov: a restart saw no busy agent and killed the night shift, a running job."""
+        self.agent("box")
+        made = cron.add("box", "a thing", at="07:00")
+        cron._running.add(made["id"])
+        try:
+            self.assertTrue([j for j in cron.all() if j["id"] == made["id"]][0]["running"])
+        finally:
+            cron._running.discard(made["id"])
+        self.assertFalse([j for j in cron.all() if j["id"] == made["id"]][0]["running"])
 
     def test_an_agent_that_was_already_awake_stays_awake(self):
         """Answer 43: why will you sleep an agent that is supposed to be up?"""
@@ -194,6 +266,18 @@ class Running(Case):
         self.assertEqual(fleet.peak, config.WAKE_AT_ONCE)
         self.assertEqual(len(fleet.asked), 5, "all five still ran, four at a time")
 
+    def test_an_unexpected_fresh_run_error_is_recorded_and_clears_running_status(self):
+        from unittest.mock import patch
+        from commandcenter import status
+
+        self.agent("box")
+        made = cron.add("box", "a thing", at="07:00", kind="fresh")
+        with patch.object(cron, "_run_fresh", side_effect=ValueError("bad run result")):
+            cron._run(made["id"])
+        self.assertNotIn(made["id"], status.jobs_interrupted())
+        self.assertEqual(cron.get(made["id"])["last_outcome"], "error: bad run result")
+        self.assertIn(made["id"], config.JOB_LOG.read_text())
+
     def test_running_by_hand_does_not_move_the_schedule(self):
         self.agent("box")
         self.fleet()
@@ -223,8 +307,60 @@ class Running(Case):
         cron._run(made["id"])
         self.assertIn("m-42", fleet.asked[0]["prompt"], "the run is told what the check printed")
 
+    def test_a_timed_out_check_stops_its_whole_process_group(self):
+        import signal
+        import subprocess
+
+        self.agent("box")
+        job = cron.add("box", "check for updates", every=1800, check="sleep 300 | cat")
+        with patch("subprocess.Popen") as popen, patch("os.killpg") as kill_group:
+            proc = popen.return_value.__enter__.return_value
+            proc.pid = 1234
+            proc.communicate.side_effect = subprocess.TimeoutExpired("bash", config.CHECK_TIMEOUT)
+
+            self.assertIn("so this run went ahead", cron._check(job))
+            self.assertTrue(popen.call_args.kwargs["start_new_session"])
+            kill_group.assert_called_once_with(proc.pid, signal.SIGKILL)
+
+
+class OnceWithAZone(Case):
+    def test_a_local_one_off_keeps_its_seconds(self):
+        local = datetime(2026, 11, 10, 15, 30, 42).timestamp()
+        self.assertEqual(cron.parse_once("2026-11-10 15:30:42"), local)
+
+    def test_a_time_with_its_zone_is_that_moment(self):
+        """An explicit time zone determines the instant a job runs."""
+        ist = cron.parse_once("2026-11-10 15:30")
+        self.assertEqual(cron.parse_once("2026-11-10T10:00:00Z"), ist)
+        self.assertEqual(cron.parse_once("2026-11-10T15:30:00+05:30"), ist)
+        self.assertEqual(cron.parse_once("2026-11-10 15:30:00"), ist)
+
 
 class Firing(Case):
+    def test_a_worker_start_failure_leaves_the_job_due_and_free_to_retry(self):
+        self.agent("box")
+        job = cron.add("box", "a thing", every=60)
+        clock.advance(61)
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("no thread")):
+            cron._tick()
+            self.assertIn("could not start", cron.run_now(job["id"]))
+        current = next(item for item in cron.all() if item["id"] == job["id"])
+        self.assertEqual(current["next"], job["next"])
+        self.assertEqual(current["last_fire"], job["last_fire"])
+        self.assertFalse(current["running"])
+
+    def test_a_one_off_that_skips_its_check_leaves_the_list(self):
+        self.agent("box")
+        fleet = self.fleet()
+        made = cron.add("box", "read new notes", in_minutes=1, check="true")
+        clock.freeze(made["next"])
+        with patch.object(cron.threading, "Thread") as worker:
+            cron._tick()
+        run = worker.call_args.kwargs
+        run["target"](*run["args"])
+        self.assertEqual(fleet.asked, [])
+        self.assertIsNone(cron.get(made["id"]))
+
     def test_a_job_fires_when_the_clock_reaches_it(self):
         self.agent("box")
         fleet = self.fleet()
@@ -249,6 +385,19 @@ class Firing(Case):
         time.sleep(0.8)
         self.assertEqual(len(fleet.asked), 1)
 
+    def test_a_run_longer_than_the_interval_does_not_overlap_the_next(self):
+        """9 Nov 2026: an every-60s job whose run took longer started a second run at once."""
+        self.agent("box")
+        fleet = self.fleet(delay=0.6)
+        cron.add("box", "a thing", every=60)
+        clock.advance(61)
+        cron._tick()
+        time.sleep(0.1)
+        clock.advance(61)
+        cron._tick()
+        time.sleep(0.9)
+        self.assertEqual(len(fleet.asked), 1, "the second turn is skipped, not stacked")
+
     def test_a_disabled_job_does_not_fire(self):
         self.agent("box")
         fleet = self.fleet()
@@ -261,6 +410,51 @@ class Firing(Case):
 
 
 class Missed(Case):
+    def test_a_second_restart_can_report_an_interrupted_job_without_counting_it_twice(self):
+        self.agent("box")
+        job = cron.add("box", "check the status", at="23:00")
+        status.job_started(job["id"], "box")
+        with patch.object(telegram, "notify", side_effect=OSError("daemon stopped before reporting")):
+            with self.assertRaises(OSError):
+                cron.catch_up()
+        cron.reset()
+        status.reset()
+
+        self.assertIn("interrupted by a restart", cron.catch_up()[0])
+        self.assertEqual(cron.get(job["id"])["missed"], 1)
+        self.assertEqual(cron.catch_up(), [])
+
+    def test_restart_counts_a_missed_retry_and_a_later_scheduled_run(self):
+        self.agent("box")
+        self.fleet(reply="task failed")
+        made = cron.add("box", "check the status", every=3600, retries=1)
+        clock.freeze(made["next"])
+        cron._run(made["id"])
+        self.assertTrue(cron.get(made["id"])["retrying"])
+        clock.advance(3600)
+
+        notes = cron.catch_up()
+        self.assertEqual(len(notes), 1)
+        self.assertIn("missed 2 runs", notes[0])
+        job = cron.get(made["id"])
+        self.assertFalse(job["retrying"])
+        self.assertEqual(job["retry_count"], 0)
+        self.assertGreater(job["next"], clock.now())
+
+    def test_restart_reports_the_saved_due_time_after_a_manual_run(self):
+        self.agent("box")
+        self.fleet()
+        made = cron.add("box", "check the status", every=3600)
+        clock.advance(1800)
+        cron._run(made["id"], manual=True)
+        self.assertEqual(cron.get(made["id"])["next"], made["next"])
+        clock.advance(2100)
+
+        notes = cron.catch_up()
+        self.assertEqual(len(notes), 1)
+        self.assertIn("missed 1 run", notes[0])
+        self.assertGreater(cron.get(made["id"])["next"], clock.now())
+
     """Answer 1, the decision most schedulers get the other way round."""
 
     def setUp(self):
@@ -341,6 +535,21 @@ class Reporting(Case):
         self.assertEqual(len(self.sent), 3)
         self.assertIn("failed", self.sent[0])
 
+    def test_the_first_run_after_a_torn_history_row_keeps_its_log_and_chat_result(self):
+        import json
+
+        self.agent("box")
+        self.fleet(reply="Done.\ntask succeeded")
+        job = cron.add("box", "Check the pipeline", at="07:00", kind="fresh", show="chat")
+        config.SHOWN_DIR.mkdir(parents=True, exist_ok=True)
+        config.JOB_LOG.write_text('{"torn":')
+        (config.SHOWN_DIR / "box.jsonl").write_text('{"torn":')
+
+        cron._run(job["id"])
+
+        self.assertEqual(json.loads(config.JOB_LOG.read_text().splitlines()[-1])["job"], job["id"])
+        self.assertEqual([row["job"] for row in cron.shown("box")], [job["id"]])
+
     def test_success_carries_the_answer_because_that_is_the_point_of_the_job(self):
         self.agent("box")
         self.fleet(reply="Two orders are stuck.\n\ntask succeeded")
@@ -360,7 +569,7 @@ class Reporting(Case):
         self.assertEqual(len(self.sent), 1)
 
     def test_a_job_shown_in_the_chat_reaches_the_agent_too(self):
-        """The owner, 21 October 2026: "agent should know what i know, and vice versa". The card is in
+        """ The card is in
         his chat, and the same result waits in the agent's mailbox."""
         from commandcenter import mailbox
         self.agent("box")
@@ -373,8 +582,44 @@ class Reporting(Case):
         self.assertIn("Three good posts", shown[0]["text"])
         self.assertEqual(mailbox.waiting("box", everything=True), 1)
 
+    def test_a_run_that_never_reached_the_api_shows_nothing_and_says_no_connection(self):
+        """13 Nov 2026: the internet was down for three hours, and 12 runs put claude's "API
+        Error: Can't reach the API server" in his chat and the agents' mailboxes as their reply."""
+        from commandcenter import fresh, mailbox
+        self.agent("box")
+        self.fleet()
+        got = {"reply": None, "model": None, "cost_usd": None, "tokens": None, "turns": None,
+               "file": None, "error": None}
+        fresh._take_result({"type": "result", "is_error": True, "api_error": "connection_failed",
+                            "result": "API Error: Can't reach the API server (ENOTFOUND)"}, got)
+        fresh.run = lambda job, prompt, timeout: dict(got)
+        made = cron.add("box", "Read the news.", at="09:00", kind="fresh", show="chat")
+        cron._run(made["id"])
+        self.assertEqual(cron.get(made["id"])["last_outcome"], "no connection")
+        self.assertEqual(cron.shown("box"), [])
+        self.assertEqual(mailbox.waiting("box", everything=True), 0)
+
+    def test_no_connection_tries_every_hour_and_the_late_run_is_told(self):
+        """try again every hour until the internet is back, and the
+        late run must know it is late, so a time-sensitive task sends nothing stale."""
+        from commandcenter import fresh
+        self.agent("box")
+        self.fleet()
+        off = {"reply": None, "error": "no connection: down", "no_connection": True}
+        prompts = []
+        fresh.run = lambda job, prompt, timeout: prompts.append(prompt) or dict(off)
+        made = cron.add("box", "Read the news.", at="09:00", kind="fresh")
+        cron._run(made["id"])
+        job = cron.get(made["id"])
+        self.assertTrue(job["offline_since"])
+        self.assertLessEqual(job["next"], clock.now() + cron.OFFLINE_RETRY_SECONDS + 1)
+        fresh.run = lambda job, prompt, timeout: prompts.append(prompt) or {"reply": "Done. task succeeded"}
+        cron._run(made["id"])
+        self.assertIn("This run is late", prompts[-1])
+        self.assertNotIn("offline_since", cron.get(made["id"]))
+
     def test_the_fleet_card_line_is_a_newer_shown_result(self):
-        """The owner, 21 October 2026: The assistant's 13:30 card was in his chat and Fleet still showed an
+        """The assistant's 13:30 card was in his chat and Fleet still showed an
         older reply. The card's line is the newest of the two."""
         from commandcenter import server
         self.agent("box")
@@ -499,6 +744,31 @@ class Calendar(Case):
         self.assertIsNone(cron.get(missed["id"]))
 
 class Watching(Case):
+    def test_a_second_watch_job_due_during_dispatch_still_runs(self):
+        import os
+        from commandcenter import watch
+
+        fired = []
+
+        def fire(job_id, paths, more):
+            fired.append(job_id)
+            if len(fired) == 2:
+                watch._stop.set()
+
+        def select(*args):
+            watch._stop.set()
+            return [], [], []
+
+        read_fd, write_fd = os.pipe()
+        os.close(write_fd)
+        with (patch.object(watch, "_due", side_effect=[([("first", [], 0)], None),
+                                                      ([("second", [], 0)], None)]),
+              patch.object(watch, "fire", side_effect=fire),
+              patch.object(watch.select, "select", side_effect=select)):
+            watch._loop(read_fd, {}, [])
+
+        self.assertEqual(fired, ["first", "second"])
+
     def test_a_change_under_a_watched_folder_runs_the_job_once_after_the_debounce(self):
         from commandcenter import watch
         config.WATCH_ROOTS = [str(self.dir)]

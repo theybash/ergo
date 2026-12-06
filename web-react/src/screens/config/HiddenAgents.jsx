@@ -1,5 +1,5 @@
 /* Hidden agents: put away with Hide, never deleted. Show brings one back to Fleet. Moved here from
-   the foot of Fleet (from user feedback: "Move hidden agents to config"). */
+   the foot of Fleet . */
 
 import { useState } from 'react'
 import { show } from '../../data/api'

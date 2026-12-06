@@ -20,20 +20,11 @@
 import { useEffect, useRef } from 'react'
 import cc from '../../data/api'
 import { pageUrl } from './urls'
+import { openFull } from '../page/open'
+import { tokens } from './frameTokens'
 
-/* The colours the wrapper page paints itself with, read off this document so a page changes
-   with the theme toggle instead of being a white rectangle in a dark console. */
-const TOKENS = ['--bg', '--surface', '--border', '--text', '--text-dim', '--text-faint',
-  '--accent', '--accent-bg', '--up', '--down', '--waiting', '--low']
 
-function tokens() {
-  const style = getComputedStyle(document.documentElement)
-  const out = {}
-  for (const name of TOKENS) { out[name] = style.getPropertyValue(name).trim() }
-  return out
-}
-
-export default function PageFrame({ id, page, fleet }) {
+export default function PageFrame({ id, page, fleet, full, agentName, onBack }) {
   const frame = useRef(null)
   const src = pageUrl(id, page.slug)
   // Held in a ref so the listener always reads the newest fleet without being rebuilt, which
@@ -107,14 +98,29 @@ export default function PageFrame({ id, page, fleet }) {
     }
   }, [id, page.slug])
 
+  /* Open full is a step inside the console, not a link to the wrapper page. The wrapper opened
+     on its own is blank: it waits for this component to boot it, and its policy forbids it
+     reaching anything else. See src/screens/page. The href is the console address of the same
+     step, so a long press or a middle click still lands somewhere that works. */
+  const fullHref = '?screen=page#/a/' + id + '/' + page.slug
   return (
-    <div className="page-frame">
+    <div className={'page-frame' + (full ? ' pf-full' : '')}>
       <div className="pf-head">
+        {full ? (
+          <button type="button" className="btn sm pf-back" onClick={onBack}>Back</button>
+        ) : null}
         <span className="pf-name">{page.title || page.slug}</span>
+        {full && agentName ? <span className="pf-agent">{agentName}</span> : null}
         <span className="pf-tag">built by the agent</span>
-        <a className="btn sm pf-open" href={src} target="_blank" rel="noopener noreferrer">
-          Open full
-        </a>
+        {full ? null : (
+          <a
+            className="btn sm pf-open"
+            href={fullHref}
+            onClick={function (e) { e.preventDefault(); openFull(id, page.slug) }}
+          >
+            Open full
+          </a>
+        )}
       </div>
 
       <div className="pf-body">

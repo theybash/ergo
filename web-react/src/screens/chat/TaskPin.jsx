@@ -5,8 +5,7 @@
    A long press, or a right click on the laptop, offers the same two things as a menu: read it
    in full, or remove it. The x removes it too.
 
-   The scroll buttons are pinned above the message box on the phone, so the quote tells the page
-   its height and they lift by that much rather than covering it. */
+   Its height for the scroll buttons is measured by Above in Replies.jsx, with the replies. */
 
 import { useEffect, useRef, useState } from 'react'
 import useTasks from '../../data/tasksStore'
@@ -32,7 +31,6 @@ export default function TaskPin({ agent }) {
   const store = useTasks()
   const [full, setFull] = useState(false)
   const [menu, setMenu] = useState(false)
-  const box = useRef(null)
   const hold = useRef(null)
   const held = useRef(false)
   const shown = !!pin && pin.to === agent
@@ -40,17 +38,6 @@ export default function TaskPin({ agent }) {
   // A new quote opens short.
   const pinId = shown ? pin.task.id : ''
   useEffect(function () { setFull(false) }, [pinId])
-
-  useEffect(function () {
-    const root = document.documentElement
-    if (!shown || !box.current) { root.style.removeProperty('--quote-h'); return undefined }
-    const el = box.current
-    const size = new ResizeObserver(function () {
-      root.style.setProperty('--quote-h', (el.offsetHeight + 6) + 'px')
-    })
-    size.observe(el)
-    return function () { size.disconnect(); root.style.removeProperty('--quote-h') }
-  }, [shown, pinId])
 
   if (!shown) { return null }
   const task = (!pin.post && !pin.open && !pin.call && store.list.find(function (t) { return t.id === pin.task.id })) || pin.task
@@ -83,7 +70,7 @@ export default function TaskPin({ agent }) {
 
   return (
     <>
-      <div className={'tq' + (full ? ' tq-full' : '')} ref={box} role="note" aria-label={pin.call ? 'Call you are replying about' : pin.open ? 'Open line you are replying about' : pin.post ? 'Post you are replying about' : 'Task you are replying about'}>
+      <div className={'tq' + (full ? ' tq-full' : '')} role="note" aria-label={pin.call ? 'Call you are replying about' : pin.open ? 'Open line you are replying about' : pin.post ? 'Post you are replying about' : 'Task you are replying about'}>
         <div className="tq-body" {...press}>
           <div className="tq-who">{whose}{pin.reopen ? ', taking it up again' : ''}</div>
           <div className="tq-what">{task.title}</div>

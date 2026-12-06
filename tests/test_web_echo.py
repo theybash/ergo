@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 ECHO = Path(__file__).resolve().parent.parent / "web-react" / "src" / "data" / "echo.js"
+TESTS = Path(__file__).resolve().parent
 NODE = shutil.which("node") or shutil.which("node", path=os.path.expanduser("~/.local/bin"))
 
 CHECK = """
@@ -28,6 +29,27 @@ class Echo(unittest.TestCase):
         got = subprocess.run([NODE, "--input-type=module", "-e", CHECK % str(ECHO)],
                              capture_output=True, text=True, timeout=30)
         self.assertEqual(got.stdout.strip(), "[true,false]", got.stderr)
+
+    def test_a_chat_reconnect_refreshes_history_and_cancels_an_old_settle_timer(self):
+        result = subprocess.run(
+            [NODE, "--experimental-vm-modules", str(TESTS / "web_socket.mjs")],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_chat_send_rejects_a_refused_delivery_in_a_200_response(self):
+        result = subprocess.run(
+            [NODE, "--experimental-vm-modules", str(TESTS / "web_send.mjs")],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_slow_fleet_read_cannot_replace_the_reconnected_stream(self):
+        result = subprocess.run(
+            [NODE, "--experimental-vm-modules", str(TESTS / "web_fleet.mjs")],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

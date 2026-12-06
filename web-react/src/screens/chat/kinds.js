@@ -55,8 +55,7 @@ function rest(text) {
 }
 
 
-/* Each kind its own element (from user feedback: "for each of these cards, it should become
-   a different element of ui"). A part with `el` is drawn by Elements.jsx; `card` and `receipt`
+/* Each kind its own element. A part with `el` is drawn by Elements.jsx; `card` and `receipt`
    stay as the quiet fallback. `fold` marks the small ones that may join a run of others. */
 const el = (kind, fields) => [{ el: kind, ...fields }]
 
@@ -175,7 +174,7 @@ function from(source, after) {
 
 /* Held messages go in front of a new one: the held part, then "[Now]", then the new message.
    Each held message is drawn as itself again, his own words as his bubble, marked as having
-   waited (from user feedback: two of his messages vanished into a "2 messages" fold). */
+   waited. */
 const HELD = /^\[(A message that arrived before this one|(\d+) messages arrived for you, oldest first)\]/
 const NOW = '\n\n[Now]\n\n'
 const AGO = /^--- ([^\n]*?) ago ---$/m

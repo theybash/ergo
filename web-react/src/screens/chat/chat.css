@@ -207,7 +207,7 @@ html.motion .ch-faces { transition: transform .18s ease, opacity .18s ease; }
 }
 
 .ch-input {
-  width: 100%; min-height: 44px; max-height: 160px;
+  width: 100%; min-height: 44px; max-height: var(--input-max, 160px);
   border: 0; background: transparent; color: var(--text);
   font: inherit; font-size: 15px; line-height: 1.5;
   padding: 10px 12px 2px; resize: none;
@@ -261,6 +261,12 @@ html.motion .ch-faces { transition: transform .18s ease, opacity .18s ease; }
   color: var(--text-faint); font-size: 11px; letter-spacing: .3px;
   text-transform: uppercase; margin: 6px 0 2px; padding: 0 10px;
 }
+.ch-plus-context {
+  display: flex; align-items: baseline; gap: 8px; margin: 6px 0 2px; padding: 0 10px;
+  color: var(--text); font-size: 13px; font-variant-numeric: tabular-nums;
+}
+.ch-plus-context .ch-plus-label { margin: 0; padding: 0; }
+.ch-plus-context-of { color: var(--text-faint); font-size: 12px; }
 .ch-plus-row { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 6px 2px; }
 .ch-plus-pick {
   padding: 5px 10px; min-height: 32px;
@@ -402,7 +408,7 @@ a.file-dl { display: inline-flex; align-items: center; justify-content: center; 
 .ch-older-quiet { margin: 0; text-align: center; color: var(--text-faint); font-size: 12px; }
 
 /* Dictation: the words as he says them, the guesses dim, and a row of cancel, level, time, done. */
-.ch-dict-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow-y: auto; color: var(--text); }
+.ch-dict-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: var(--input-max, 160px); overflow-y: auto; color: var(--text); }
 .ch-dict-draft { color: var(--text-faint); }
 .ch-dict-note { margin: 4px 4px 0; font-size: 12.5px; color: var(--needs); }
 .ch-dict-row { gap: 10px; }
@@ -412,7 +418,13 @@ a.file-dl { display: inline-flex; align-items: center; justify-content: center; 
 
 /* A code block with its copy button in the top right corner. */
 .codeblock { position: relative; }
-.codeblock pre { padding-right: 64px; }
+.codeblock pre { padding-top: 38px; }
+
+/* Maths, drawn by KaTeX. A wide block scrolls sideways inside the bubble rather than past it. */
+.math-block { margin: 8px 0; overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; padding: 2px 0; }
+.math-block .katex-display { margin: 0; }
+.math-wait { margin: 8px 0; font-family: var(--font-mono); font-size: 12.5px; color: var(--text-dim); white-space: pre-wrap; }
+.bubble .katex { font-size: 1.12em; }
 .code-copy {
   position: absolute; top: 6px; right: 6px; z-index: 1;
   border: 1px solid var(--border); border-radius: 8px; background: var(--surface);
@@ -554,9 +566,10 @@ html:has(.chat-scroll), .chat-scroll, .chat-scroll * { overflow-anchor: none; }
 
   /* The keyboard is up. The tab bar gives its room to the chat, and the composer sits on the
      keyboard. See Log.jsx, where kb-up is set. */
-  html.kb-up { --bar-h: 0px; }
+  html.kb-up { --bar-h: var(--keyboard-inset, 0px); }
   html.kb-up .tabbar { display: none; }
-  html.kb-up .composer-wrap { bottom: 0; }
+  html.kb-up .chat-scroll { padding-bottom: var(--keyboard-inset, 0px); }
+  html.kb-up .composer-wrap { bottom: var(--keyboard-inset, 0px); }
 }
 
 /* A scheduled job's result, shown for the owner among the messages. A light green tint and a small
@@ -646,3 +659,41 @@ html:has(.chat-scroll), .chat-scroll, .chat-scroll * { overflow-anchor: none; }
 .ch-compacted > summary::before { content: "▸ "; }
 .ch-compacted[open] > summary::before { content: "▾ "; }
 .ch-compacted-body { margin-top: 6px; color: var(--text-dim, var(--text-faint)); font-size: 13px; max-height: 60vh; overflow-y: auto; }
+
+/* The grip that sets how tall the box may grow. Only in a short window, like the float panel or a
+   phone with the keyboard up, where the box can cover the conversation. */
+.ch-grip { display: none; }
+@media (max-height: 600px) {
+  .ch-grip {
+    display: block; height: 18px; margin: 0 auto -4px; width: 64px; cursor: ns-resize;
+    touch-action: none; position: relative;
+  }
+  .ch-grip::after {
+    content: ''; position: absolute; left: 16px; right: 16px; top: 7px; height: 4px;
+    border-radius: 2px; background: var(--text-faint); opacity: .5;
+  }
+}
+.ch-mic-mark { display: inline-block; vertical-align: -2px; margin-right: 5px; opacity: .7; }
+
+/* Replies to parts of a message (Replies.jsx). */
+.rq-pick { position: fixed; z-index: 70; width: 96px; padding: 9px 0; border-radius: 12px; border: 1px solid var(--border); background: #2f2b28; color: var(--accent); font: 500 14px var(--font-ui); box-shadow: 0 8px 28px rgba(0,0,0,.45); cursor: pointer; }
+.rq { margin: 0 0 6px; background: var(--bg); border-radius: 12px; display: flex; flex-direction: column; gap: 6px; max-height: 30vh; overflow-y: auto; }
+.rq-grip { position: sticky; top: 0; z-index: 2; flex: none; height: 14px; margin-bottom: -6px; background: var(--bg); cursor: ns-resize; touch-action: none; }
+.rq-grip::after { content: ''; display: block; width: 36px; height: 4px; margin: 5px auto 0; border-radius: 2px; background: var(--border); }
+.rq-grip:hover::after { background: var(--text-faint); }
+.rq-top { position: sticky; top: 14px; z-index: 2; background: var(--bg); display: flex; justify-content: space-between; align-items: center; padding: 0 4px; font: 500 12px var(--font-ui); color: var(--text-faint); }
+.rq-count { background: none; border: 0; padding: 4px 0; color: inherit; font: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+.rq-chev { display: inline-block; font-size: 13px; line-height: 1; transform: translateY(-2px); transition: transform .15s; }
+.rq-chev.folded { transform: rotate(180deg) translateY(-1px); }
+.rq-send { background: none; border: 0; color: var(--accent); font: 500 13px var(--font-ui); cursor: pointer; padding: 4px 2px; }
+.rq-one { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 8px 10px; }
+.rq-q { display: flex; gap: 8px; align-items: flex-start; border-left: 2px solid var(--accent); padding-left: 9px; font-size: 12.5px; line-height: 1.4; color: var(--text-dim); }
+.rq-q span { flex: 1; min-width: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.rq-x { flex: none; width: 24px; height: 24px; border: 0; border-radius: 50%; background: none; color: var(--text-faint); font-size: 16px; cursor: pointer; }
+.rq-a { display: block; width: 100%; margin-top: 6px; border: 0; background: none; resize: none; color: var(--text); font: 400 14.5px/1.4 var(--font-ui); padding: 2px 0; outline: none; }
+.rq-a::placeholder { color: var(--text-faint); }
+
+/* A video an agent names in its reply: a player, with a plain download link under it. */
+.md-video { display: block; max-width: 520px; margin: 8px 0; }
+.md-video video { display: block; width: 100%; border-radius: 12px; background: #000; }
+.md-video-dl { display: inline-block; margin-top: 6px; color: var(--accent); font-size: 13px; text-decoration: none; }

@@ -5,6 +5,14 @@ import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.net.Uri
+import android.provider.Settings
+import org.json.JSONArray
 import org.json.JSONObject
 import java.lang.ref.WeakReference
 
@@ -29,6 +37,84 @@ class CCNativePlugin : Plugin() {
         current = WeakReference(this)
     }
 
+    override fun handleOnDestroy() {
+        if (current.get() === this) current = WeakReference(null)
+        super.handleOnDestroy()
+    }
+
+    @PluginMethod
+    fun widgetsChanged(call: PluginCall) {
+        WidgetData.refresh(context)
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun focusStatus(call: PluginCall) { call.resolve(FocusWatch.status(context)) }
+
+    @PluginMethod
+    fun focusStart(call: PluginCall) {
+        FocusWatch.setEnabled(context, true)
+        activity.runOnUiThread {
+            when {
+                !FocusWatch.usageAccess(context) -> activity.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                !Settings.canDrawOverlays(context) -> activity.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + context.packageName)))
+            }
+            CommandService.focusChanged()
+            call.resolve(FocusWatch.status(context))
+        }
+    }
+
+    @PluginMethod
+    fun focusStop(call: PluginCall) {
+        FocusWatch.setEnabled(context, false)
+        CommandService.focusChanged()
+        call.resolve(FocusWatch.status(context))
+    }
+
+    @PluginMethod
+    fun focusRules(call: PluginCall) {
+        if (FocusWatch.setRules(context, call.data)) CommandService.focusChanged()
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun focusApps(call: PluginCall) {
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val pm = context.packageManager
+        @Suppress("DEPRECATION")
+        val apps = pm.queryIntentActivities(launcher, 0)
+            .filter { it.activityInfo.packageName != context.packageName }
+            .distinctBy { it.activityInfo.packageName }
+        val found = JSONArray()
+        for (app in apps) {
+            found.put(JSObject().put("package", app.activityInfo.packageName)
+                .put("label", app.loadLabel(pm).toString()))
+        }
+        call.resolve(JSObject().put("apps", found))
+    }
+
+    override fun handleOnResume() {
+        super.handleOnResume()
+        // Back from the usage access or overlay screen: start watching if both are given now.
+        CommandService.focusChanged()
+    }
+
+    /* A page event for phone diagnosis: a fixed name and numbers only (docs/diagnosis.md). The
+       reply carries the native clock, so the page can pair its own clock with it. */
+    @PluginMethod
+    fun diagnosis(call: PluginCall) {
+        Diagnosis.init(context)
+        Diagnosis.page(call.data)
+        call.resolve(JSObject().put("elapsed_ms", android.os.SystemClock.elapsedRealtime()))
+    }
+
+    @PluginMethod
+    fun diagnosisCapture(call: PluginCall) {
+        Diagnosis.init(context)
+        Diagnosis.upload(explicit = true)
+        call.resolve(JSObject().put("ok", true))
+    }
+
     /* Float this agent's face over every app: "Float" in the chat menu. */
     @PluginMethod
     fun float(call: PluginCall) {
@@ -42,6 +128,29 @@ class CCNativePlugin : Plugin() {
     }
 
     /* The chime when an agent finishes its turn, for Config. */
+    /* The feed's video in full screen ("full screen, naturally goes in
+       the horizontal mode"). The web view refuses the page's own full screen, so the page covers
+       itself and asks here: the bars hide, and a wide video turns the phone sideways. Off puts
+       both back. */
+    @PluginMethod
+    fun videoMode(call: PluginCall) {
+        val on = call.getBoolean("on") ?: false
+        val landscape = call.getBoolean("landscape") ?: false
+        val act = activity ?: run { call.resolve(); return }
+        act.runOnUiThread {
+            val bars = androidx.core.view.WindowCompat.getInsetsController(act.window, act.window.decorView)
+            if (on) {
+                bars.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                bars.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                if (landscape) act.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                bars.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                act.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+            call.resolve()
+        }
+    }
+
     @PluginMethod
     fun getChime(call: PluginCall) {
         call.resolve(JSObject().put("chime", Notices.chime(context)))
@@ -72,11 +181,22 @@ class CCNativePlugin : Plugin() {
         call.resolve()
     }
 
+    /* The NativeCall spike's switch: {on} turns an agent's ring into a native call on Answer.
+       Answers whether it is on. Without {on}, only answers. */
+    @PluginMethod
+    fun nativeCall(call: PluginCall) {
+        if (call.data.has("on")) NativeCall.setEnabled(context, call.getBoolean("on", false) == true)
+        call.resolve(JSObject().put("on", NativeCall.enabled(context)))
+    }
+
     /* The call on the loudspeaker or the earpiece. Answers which one it is now. */
     @PluginMethod
     fun setSpeaker(call: PluginCall) {
-        CallAudio.setSpeaker(context, call.getBoolean("on", false) == true)
-        call.resolve(com.getcapacitor.JSObject().put("on", CallAudio.speaker))
+        val speak = call.getBoolean("on", false) == true
+        main.post {
+            CallAudio.setSpeaker(context, speak)
+            call.resolve(JSObject().put("on", CallAudio.speaker))
+        }
     }
 
     @PluginMethod
@@ -211,19 +331,33 @@ class CCNativePlugin : Plugin() {
     }
 
     companion object {
+        private val main = Handler(Looper.getMainLooper())
         private var current = WeakReference<CCNativePlugin>(null)
 
         /* One message to the page. `done` hears false when no console is loaded to take it,
            so the caller can load a deep link instead. */
         fun send(message: JSONObject, done: ((Boolean) -> Unit)? = null) {
-            val web = current.get()?.bridge?.webView
-            if (web == null) {
-                done?.invoke(false)
-                return
+            main.post {
+                val plugin = current.get()
+                val host = plugin?.activity
+                val web = plugin?.bridge?.webView
+                if (host == null || host.isFinishing || host.isDestroyed || web?.isAttachedToWindow != true) {
+                    done?.invoke(false)
+                    return@post
+                }
+                val origin = ErgoWeb.origin(plugin.bridge.serverUrl)
+                if (origin == null) {
+                    done?.invoke(false)
+                    return@post
+                }
+                val js = "(function(){if(location.origin!==${JSONObject.quote(origin)}||!window.ccNativeReady){return false}" +
+                    "window.dispatchEvent(new CustomEvent('ccnative',{detail:$message}));return true})()"
+                try {
+                    web.evaluateJavascript(js) { result -> done?.invoke(result == "true") }
+                } catch (_: IllegalStateException) {
+                    done?.invoke(false)
+                }
             }
-            val js = "(function(){if(!window.ccNativeReady){return false}" +
-                "window.dispatchEvent(new CustomEvent('ccnative',{detail:$message}));return true})()"
-            web.post { web.evaluateJavascript(js) { result -> done?.invoke(result == "true") } }
         }
     }
 }

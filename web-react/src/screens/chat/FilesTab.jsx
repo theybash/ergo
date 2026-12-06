@@ -82,16 +82,16 @@ export function FileView({ agent, name, onClose }) {
 
   useEffect(function () {
     if (!name) { return undefined }
-    let live = true
+    const request = new AbortController()
     setText(null)
     setError('')
-    fetch(cc.fileUrl(agent, name))
+    fetch(cc.fileUrl(agent, name), { signal: request.signal })
       .then(function (r) {
         if (!r.ok) { throw new Error('That file is no longer there.') }
         return r.text()
       })
-      .then(function (t) { if (live) { setText(t) } }, function (e) { if (live) { setError(e.message) } })
-    return function () { live = false }
+      .then(function (t) { if (!request.signal.aborted) { setText(t) } }, function (e) { if (!request.signal.aborted) { setError(e.message) } })
+    return function () { request.abort() }
   }, [agent, name])
 
   if (!name) { return null }

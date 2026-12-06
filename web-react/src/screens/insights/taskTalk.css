@@ -1,0 +1,92 @@
+/* A task's activity and its reply box: Linear's issue page (mock D, 15 Nov 2026). */
+.tt-scroll { padding-bottom: 20px; }
+.tt { margin: 8px 0 0; }
+.tt-label { margin: 22px 0 10px; font: 600 11.5px/1 var(--font-ui); letter-spacing: .05em; text-transform: uppercase; color: var(--text-faint); }
+.tt-line { position: relative; }
+.tt-line::before { content: ''; position: absolute; left: 9px; top: 8px; bottom: 8px; width: 1px; background: var(--border); }
+.tt-ev { position: relative; display: flex; gap: 12px; align-items: flex-start; padding: 5px 0; font-size: 13px; line-height: 1.45; color: var(--text-faint); }
+.tt-ev i { flex: 0 0 19px; height: 19px; border-radius: 50%; border: 1px solid var(--border); background: var(--bg); display: grid; place-items: center; font-style: normal; font-size: 10px; line-height: 1; color: var(--text-faint); }
+.tt-ev > span:not(.tt-fold) { flex: 1; min-width: 0; padding-top: 1px; }
+.tt-ev b { color: var(--text-dim); font-weight: 500; }
+.tt-sub { font-size: 12px; }
+.tt-ev .tt-fold { flex: 0 0 auto; padding-top: 1px; padding: 0 4px; color: var(--text-faint); font-size: 14px; line-height: 1.3; }
+.tt-foldrow { cursor: pointer; min-height: 32px; -webkit-tap-highlight-color: transparent; }
+.tt-foldrow:active { opacity: .7; }
+.tt-when { white-space: nowrap; }
+.bd-pg-title { margin: 4px 0 6px; font: 400 28px/1.15 var(--font-display); color: var(--text); overflow-wrap: anywhere; }
+.tt-card { position: relative; margin: 8px 0 8px 31px; padding: 10px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.tt-pending { opacity: .6; }
+.tt-h { margin: 0 0 4px; font-size: 12.5px; color: var(--text-faint); }
+.tt-h b { color: var(--text); font-weight: 500; }
+.tt-said { margin: 0; font-size: 15px; line-height: 1.45; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.tt-prose { font-size: 15px; line-height: 1.5; color: var(--text); overflow-wrap: anywhere; }
+.tt-prose p { margin: 0 0 8px; }
+.tt-prose > :last-child { margin-bottom: 0; }
+#screen-insights .tt-more { min-height: 0; margin-top: 4px; padding: 2px 0; border: 0; background: none; color: var(--accent); font: 13.5px var(--font-ui); }
+.tt-error { font-size: 13px; color: var(--needs); }
+
+/* The box: on the bottom edge, outside the part that scrolls. */
+.tt-box { flex: 0 0 auto; margin: 0 12px calc(env(safe-area-inset-bottom, 0px) + 12px); padding: 10px 12px 8px 14px; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); }
+.tt-box textarea { display: block; width: 100%; min-height: 26px; max-height: 140px; resize: none; box-sizing: border-box; padding: 2px 0; border: 0; background: none; color: var(--text); font: 16px/1.4 var(--font-ui); outline: none; }
+.tt-row { display: flex; align-items: center; gap: 10px; margin-top: 4px; min-height: 34px; }
+.tt-sp { flex: 1; }
+#screen-insights .tt-mic { width: 34px; height: 34px; min-height: 0; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--text-dim); display: grid; place-items: center; }
+#screen-insights .tt-mic.on { background: var(--accent); color: #06120e; }
+#screen-insights .tt-send, #screen-insights .tt-done { flex: 0 0 auto; height: 34px; min-height: 0; border: 0; border-radius: 17px; background: var(--accent); color: #06120e; font: 500 14px var(--font-ui); }
+#screen-insights .tt-send { width: 34px; padding: 0; font-size: 17px; }
+#screen-insights .tt-done { padding: 0 16px; }
+#screen-insights .tt-send:disabled { opacity: .5; }
+
+/* The card holds the scroller and the box in a column. */
+.bd-pg { display: flex; flex-direction: column; }
+.bd-pg-main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.bd-pg-main > .tt-scroll { flex: 1; min-height: 0; }
+.bd-pg-meta { margin: 0 0 4px; font-size: 13.5px; color: var(--text-faint); }
+.bd-pg-side { display: none; }
+
+/* Laptop: the list stays in view on the left; the card takes the right part of the screen, with
+   the activity in the middle and the task's settings in a column of their own. */
+@media (min-width: 900px) {
+  .toolview.bd-pg { left: auto; width: min(1000px, 68vw); border-left: 1px solid var(--border); box-shadow: -24px 0 48px rgba(0, 0, 0, .35); }
+  .task-card-split:has(.toolview.bd-pg) {
+    --bd-pg-w: max(68vw, calc(100vw - 420px));
+    --bd-pg-top: var(--topbar-h);
+    width: auto;
+    max-width: none;
+    height: calc(100dvh - var(--bd-pg-top));
+    margin: 0 var(--bd-pg-w) 0 0;
+    overflow-y: auto;
+  }
+  body:has(.vc-bar) .task-card-split:has(.toolview.bd-pg) { --bd-pg-top: calc(var(--topbar-h) + 52px); }
+  .task-card-split .toolview.bd-pg { top: var(--bd-pg-top); width: var(--bd-pg-w); box-shadow: none; }
+  .task-card-split .bd-pg > .toolview-bar {
+    min-height: calc(var(--s4) + var(--tp-tab-offset) + var(--tp-tab-height) + 1px);
+  }
+  .task-card-split:has(.toolview.bd-pg) .yl-title {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .bd-pg-body { flex: 1; min-height: 0; display: flex; }
+  .bd-pg-main { min-width: 0; }
+  .bd-pg-main > .tt-scroll { padding: 18px 28px 20px; }
+  .bd-pg-main .tt-box { margin: 0 24px 18px; }
+  .bd-pg-side { display: block; flex: 0 0 260px; padding: 18px 20px; border-left: 1px solid var(--border); overflow: auto; }
+  .bd-pg-title { font-size: 30px; }
+  .bd-pg-k { margin: 14px 0 4px; font-size: 12px; color: var(--text-faint); }
+  .bd-pg-k:first-child { margin-top: 0; }
+  .bd-pg-v { margin: 0; font-size: 14px; color: var(--text); }
+  .bd-pg-side .tr-reminders { margin: 4px 0 0; }
+  .task-card-split .bd-pg-side .tr-segment { display: flex; }
+  .task-card-split #screen-insights .bd-pg-side .tr-segment button {
+    flex: 1;
+    justify-content: center;
+    padding: 5px 0;
+  }
+  #screen-insights .bd-pg-side .tt-done { display: block; width: 100%; height: 40px; margin-top: 22px; border-radius: 10px; }
+}
+.bd-pg-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+@media (min-width: 900px) { .bd-pg-body { flex-direction: row; } }

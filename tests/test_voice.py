@@ -237,14 +237,11 @@ class Session(VoiceCase):
     def test_the_key_is_stripped_when_it_is_read(self):
         """A trailing newline in var/secrets.env is the ordinary way a key arrives unusable."""
         import os
-        import importlib
-        os.environ["OPENAI_API_KEY"] = " sk-with-space\n"
-        try:
-            self.assertEqual(importlib.reload(config).OPENAI_KEY, "sk-with-space")
-        finally:
-            os.environ.pop("OPENAI_API_KEY", None)
-            importlib.reload(config)
-            config.use_var(self.dir / "var", views=self.dir / "views")
+        import runpy
+
+        with mock.patch.dict(os.environ, {"PLATFORM_VAR": str(config.VAR),
+                                          "OPENAI_API_KEY": " sk-with-space\n"}):
+            self.assertEqual(runpy.run_path(config.__file__)["OPENAI_KEY"], "sk-with-space")
 
 
 # -- the briefing ----------------------------------------------------------------
@@ -631,6 +628,17 @@ class Budget(VoiceCase):
         voice.end_session("live_one", 600)
         self.assertEqual(voice.usage()["seconds"], 600.0)
 
+    def test_a_replayed_end_after_restart_and_midnight_is_free(self):
+        voice.end_session("live_one", 90)
+        voice.reset()
+        voice.end_session("live_one", 90)
+        self.assertEqual(voice.usage()["seconds"], 90)
+        clock.advance(24 * 60 * 60)
+        voice.end_session("live_one", 90)
+        self.assertEqual(voice.usage()["seconds"], 0)
+        voice.end_session("live_one", 100)
+        self.assertEqual(voice.usage()["seconds"], 10)
+
     def test_a_later_larger_number_for_the_same_session_tops_it_up(self):
         voice.end_session("live_one", 600)
         voice.end_session("live_one", 900)
@@ -716,6 +724,14 @@ class ReadFile(VoiceCase):
             self.write(name, "a credential")
             got = voice.read_file(str(self.root / name))
             self.assertEqual(got, voice.NOT_ALLOWED, name)
+
+    def test_the_logins_of_claude_codex_gh_and_chrome_are_refused(self):
+        """9 Nov 2026: ~/.config/gh/hosts.yml and the Claude and Codex logins were readable aloud."""
+        for name in (".claude/.credentials.json", ".codex/auth.json", ".config/gh/config.yml",
+                     ".git-credentials", "house/agent/tokens/personal.json", "app/release.keystore",
+                     "var/browsers/side-personal/Default/Cookies", "certs/server.pem"):
+            self.write(name, "a credential")
+            self.assertEqual(voice.read_file(str(self.root / name)), voice.NOT_ALLOWED, name)
 
     def test_anything_under_var_secrets_is_refused_by_its_folder(self):
         self.write("var/secrets/openai", "a key")
@@ -1254,15 +1270,26 @@ class Routes(VoiceCase):
         self.addCleanup(httpd.shutdown)
         self.port = httpd.server_address[1]
 
-    def hit(self, method, path, body=None):
+    def hit(self, method, path, body=None, headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         payload = json.dumps(body or {}) if method == "POST" else None
-        conn.request(method, path, body=payload,
-                     headers={"Content-Type": "application/json"} if payload else {})
+        request_headers = {"Content-Type": "application/json"} if payload else {}
+        if headers is None and method == "POST" and path.startswith("/api/voice/"):
+            request_headers["X-Forwarded-For"] = "fd7a:115c:a1e0::2"
+        request_headers.update(headers or {})
+        conn.request(method, path, body=payload, headers=request_headers)
         reply = conn.getresponse()
         got = json.loads(reply.read() or b"{}")
         conn.close()
         return reply.status, got
+
+    def test_call_signalling_refuses_agents_and_other_pages(self):
+        for endpoint in ("session", "offer", "tool", "log", "end"):
+            with self.subTest(endpoint=endpoint):
+                path = "/api/voice/" + endpoint
+                self.assertEqual(self.hit("POST", path, headers={})[0], 403)
+                self.assertEqual(self.hit("POST", path, headers={"X-Platform-Agent": "boxer"})[0], 403)
+                self.assertEqual(self.hit("POST", path, headers={"Origin": "null"})[0], 403)
 
     def test_the_session_route_says_503_when_there_is_no_key(self):
         config.OPENAI_KEY = ""
@@ -1303,9 +1330,9 @@ class Routes(VoiceCase):
         self.assertEqual(voice.calls(5), [])
 
     def beacon(self, path, raw, ctype):
-        """A post the way navigator.sendBeacon sends one: the body and its type, nothing else."""
+        """A beacon through the console proxy, with no Origin header."""
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        conn.request("POST", path, body=raw, headers={"Content-Type": ctype})
+        conn.request("POST", path, body=raw, headers={"Content-Type": ctype, "X-Forwarded-For": "fd7a:115c:a1e0::2"})
         reply = conn.getresponse()
         got = json.loads(reply.read() or b"{}")
         conn.close()
@@ -1523,11 +1550,10 @@ class Image(VoiceCase):
 
     def test_the_setting_defaults_to_gpt_6_luna_and_can_be_changed(self):
         import os
-        import importlib
-        os.environ["PLATFORM_VOICE_VISION_MODEL"] = "gpt-6-astra"
-        try:
-            self.assertEqual(importlib.reload(config).VOICE_VISION_MODEL, "gpt-6-astra")
-        finally:
+        import runpy
+
+        with mock.patch.dict(os.environ, {"PLATFORM_VAR": str(config.VAR)}):
             os.environ.pop("PLATFORM_VOICE_VISION_MODEL", None)
-            self.assertEqual(importlib.reload(config).VOICE_VISION_MODEL, "gpt-6-luna")
-            config.use_var(self.dir / "var", views=self.dir / "views")
+            self.assertEqual(runpy.run_path(config.__file__)["VOICE_VISION_MODEL"], "gpt-6-luna")
+            os.environ["PLATFORM_VOICE_VISION_MODEL"] = "gpt-6-astra"
+            self.assertEqual(runpy.run_path(config.__file__)["VOICE_VISION_MODEL"], "gpt-6-astra")

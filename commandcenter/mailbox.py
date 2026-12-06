@@ -26,7 +26,7 @@ import threading
 import time
 import uuid
 
-from . import config
+from . import config, storage
 
 _lock = threading.RLock()
 _held = None
@@ -63,10 +63,52 @@ def _load():
     return _held
 
 
-def _save():
-    tmp = config.VAR / "mailbox.json.tmp"
-    tmp.write_text(json.dumps(_held, indent=2))
-    tmp.replace(config.VAR / "mailbox.json")
+def _save(state=None):
+    storage.write_text(config.VAR / "mailbox.json",
+                       json.dumps(_held if state is None else state, indent=2))
+
+
+def _replace_messages(agent_id, messages):
+    global _held
+    updated = dict(_load())
+    if messages:
+        updated[agent_id] = messages
+    else:
+        updated.pop(agent_id, None)
+    _save(updated)
+    _held = updated
+
+
+def peek(agent_id):
+    """Read the held batch without taking it off disk."""
+    with _lock:
+        return [dict(row) for row in _load().get(agent_id, [])]
+
+
+def acknowledge(agent_id, delivered):
+    """Remove only the messages that reached the engine."""
+    ids = {row["id"] for row in delivered}
+    if not ids:
+        return
+    with _lock:
+        rows = _load().get(agent_id, [])
+        remaining = [row for row in rows if row["id"] not in ids]
+        if len(remaining) != len(rows):
+            _replace_messages(agent_id, remaining)
+
+
+def prioritize(agent_id, message_id):
+    """Mark a waiting message to go at the end of the current turn."""
+    with _lock:
+        rows = _load().get(agent_id, [])
+        for i, row in enumerate(rows):
+            if row["id"] == message_id:
+                if not row.get("urgent"):
+                    updated = rows.copy()
+                    updated[i] = {**row, "urgent": True}
+                    _replace_messages(agent_id, updated)
+                return True
+        return False
 
 
 def hold(agent_id, text, quiet=False, ts=None, urgent=False):
@@ -78,9 +120,9 @@ def hold(agent_id, text, quiet=False, ts=None, urgent=False):
             m["quiet"] = True
         if urgent:
             m["urgent"] = True
-        held.setdefault(agent_id, []).append(m)
-        _save()
-        return len(held[agent_id])
+        messages = held.get(agent_id, []) + [m]
+        _replace_messages(agent_id, messages)
+        return len(messages)
 
 
 def _shown(msgs):

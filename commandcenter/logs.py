@@ -16,7 +16,7 @@ import logging.handlers
 import os
 import sys
 
-from . import config
+from . import config, storage
 
 # One logger tree. Every module asks for `logs.get(__name__)` and gets a child of this, so a single
 # level change affects everything and the module name appears on every line.
@@ -80,3 +80,25 @@ def setup(level=None):
 
 def current_file():
     return config.VAR / "logs" / "daemon.log"
+
+
+def append_row(path, line, *, durable=False):
+    """Add one line to a .jsonl file, on a fresh line.
+
+    A crash in the middle of a write can leave a half line with no newline at the end. A plain append
+    would glue the next row to it, and the reader would drop both. So when the file does not end in a
+    newline, the row starts with one, and only the torn half is lost.
+    """
+    data = (line.rstrip("\n") + "\n").encode("utf-8")
+    created = durable and not os.path.exists(path)
+    with open(path, "a+b") as fh:
+        if fh.seek(0, os.SEEK_END) > 0:
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                data = b"\n" + data
+        fh.write(data)
+        if durable:
+            fh.flush()
+            os.fsync(fh.fileno())
+    if created:
+        storage.sync_directory(os.path.dirname(path) or ".")

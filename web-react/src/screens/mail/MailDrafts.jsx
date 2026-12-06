@@ -9,7 +9,7 @@
    A scheduled mail shows its time and can be taken back until it goes. */
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { mailDrafts, sendMail, scheduleMail, cancelMail, discardMail } from '../../data/api'
+import { mailDrafts, sendMail, scheduleMail, cancelMail, discardMail, editMail } from '../../data/api'
 import { onMail } from '../../data/fleetStore'
 import { faceColour, ago } from '../feed/Post'
 import '../feed/feed.css'
@@ -64,6 +64,34 @@ const CLOSE = (
 /* One email, drawn as a feed post: the agent's face and name, the mail quoted the way a post
    quotes a draft, and the post's quiet row of actions under it. framed is the chat's and
    Insights' version: no face, a frame around it, as Post draws itself in the chat. */
+/* Grow a box to its words. Measuring means a moment at 'auto', which makes the page shorter and
+   lets the browser move the scroll; so the scroll is put back at once ("Whenever
+   I type something or backspace while in box. It resets to middle"). */
+function scroller(el) {
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    const y = window.getComputedStyle(p).overflowY
+    if ((y === 'auto' || y === 'scroll') && p.scrollHeight > p.clientHeight) { return p }
+  }
+  return null
+}
+
+// Chrome grows a box by itself with field-sizing: content, with no collapse at all. The measuring
+// below is only for a browser without it.
+const NATIVE = typeof CSS !== 'undefined' && CSS.supports && CSS.supports('field-sizing', 'content')
+
+function fit(el) {
+  if (NATIVE) { el.style.fieldSizing = 'content'; el.style.height = ''; return }
+  const sc = scroller(el)
+  const top = sc ? sc.scrollTop : window.scrollY
+  el.style.height = 'auto'
+  el.style.height = el.scrollHeight + 'px'
+  if (sc) { sc.scrollTop = top } else { window.scrollTo(0, top) }
+}
+
+function fields(d) {
+  return { to: d.to.join(', '), cc: (d.cc || []).join(', '), subject: d.subject, body: d.body }
+}
+
 function MailCard({ d, onDone, framed }) {
   const [to, setTo] = useState(d.to.join(', '))
   const [cc, setCc] = useState((d.cc || []).join(', '))
@@ -84,6 +112,32 @@ function MailCard({ d, onDone, framed }) {
   const now = useNow(queued)
   const left = queued ? Math.max(0, Math.round((d.send_at || 0) - now)) : 0
   const edits = { to: to, cc: cc, subject: subject, body: body }
+  const saved = useRef(fields(d))
+
+  /* The agent changed the card in place: show its new words. His own saves come back too, and
+     those are left alone, so the box never jumps under his fingers. */
+  useEffect(function () {
+    if (d.edited_by === 'owner') { return }
+    const fresh = fields(d)
+    saved.current = fresh
+    setTo(fresh.to); setCc(fresh.cc); setSubject(fresh.subject); setBody(fresh.body)
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- only a new revision matters here
+  }, [d.rev])
+
+  /* His edits are saved as he types ("your edits saved where I can read
+     them"), so a reload keeps them and the agent sees what he changed. */
+  useEffect(function () {
+    if (queued) { return undefined }
+    const now = { to: to, cc: cc, subject: subject, body: body }
+    const was = saved.current
+    if (now.to === was.to && now.cc === was.cc && now.subject === was.subject && now.body === was.body) { return undefined }
+    const t = window.setTimeout(function () {
+      saved.current = now
+      editMail(d.id, now).catch(function (e) { setError(e.message || 'Your edit was not saved.') })
+    }, 800)
+    return function () { window.clearTimeout(t) }
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- the fields are the trigger
+  }, [to, cc, subject, body, queued])
   const name = d.agent_name || d.agent
   const later = d.suggest_at && d.suggest_at > Date.now() / 1000 + 60
 
@@ -91,16 +145,14 @@ function MailCard({ d, onDone, framed }) {
   useLayoutEffect(function () {
     const el = box.current
     if (!el) { return }
-    el.style.height = 'auto'
-    el.style.height = el.scrollHeight + 'px'
+    fit(el)
     setTall(el.scrollHeight > TALL)
   }, [body, queued])
 
   useLayoutEffect(function () {
     const el = subj.current
     if (!el) { return }
-    el.style.height = 'auto'
-    el.style.height = el.scrollHeight + 'px'
+    fit(el)
   }, [subject, queued])
 
   async function run(fn) {

@@ -4,12 +4,15 @@
    Delegates fold under their parent, the same fold as the fleet: the
    parent's row ends in a face stack, and a tap on it unfolds them. The open agent's own parent is
    always unfolded, so the picked row is never hidden. Search looks through every agent, delegates
-   too, and shows the matches as a flat list. */
+   too, and shows the matches as a flat list.
+
+   Each row starts with the agent's face. An agent
+   that is not awake has a dimmed face, the same as its card in the fleet. */
 
 import { useRef, useState } from 'react'
 import useGlider from './useGlider'
 import useFolds from '../data/folds'
-import Dot from '../primitives/Dot'
+import Face from '../primitives/Face'
 import FaceStack from '../primitives/FaceStack'
 import { unread } from '../data/when'
 
@@ -20,7 +23,11 @@ export default function Rail({ agents, active, onPick }) {
   useGlider(wrap, active, { axis: 'v', selector: '[aria-current="true"]', parent: true })
 
   const ids = new Set(agents.map(function (a) { return a.id }))
-  const subsOf = function (id) { return agents.filter(function (a) { return a.parent === id }) }
+  // Archived delegates stay out of the list ("hide em it looks cluttered
+  // otherwise"). Search still finds them, and the one whose chat is open still shows.
+  const subsOf = function (id) {
+    return agents.filter(function (a) { return a.parent === id && (!a.archived || a.id === active) })
+  }
   const picked = agents.find(function (a) { return a.id === active })
   const q = query.trim().toLowerCase()
 
@@ -61,7 +68,8 @@ export default function Rail({ agents, active, onPick }) {
                   aria-current={agent.id === active ? 'true' : undefined}
                   onClick={function () { onPick(agent.id) }}
                 >
-                  <Dot state={agent.state} />
+                  <Face id={agent.id} name={agent.name} size={sub ? 20 : 24} aria-hidden="true"
+                    className={'rail-face' + (agent.state === 'up' || agent.state === 'working' ? '' : ' asleep')} />
                   <span className="rail-name">{agent.name}</span>
                   {unread(agent) ? <span className="ac-unread" role="img" aria-label="Unread"></span> : null}
                   {agent.needs > 0 ? <span className="count">{agent.needs}</span> : null}

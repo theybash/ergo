@@ -2,7 +2,7 @@ import { useSyncExternalStore } from 'react'
 
 /* The task pinned on top of an agent's chat, after Prompt on its card.
  *
- * Browser memory only. A reload drops it, and that is fine: the task is still on Insights. It
+ * Browser memory only, except a call's pin, which waits out one reload. A reload drops it, and that is fine: the task is still on Insights. It
  * sits above the message box like a WhatsApp reply. The message he sends with it carries the
  * task's id and title, so the agent knows which one he means, and then the pin goes.
  *
@@ -60,8 +60,25 @@ export function pinCall(agent, text) {
     task: { id: 'call', title: text, agent: agent, agent_name: '', source: '' },
     call: true, to: agent, reopen: false, used: false,
   }
+  // Keep the pinned call prompt across a page reload.
+  try { window.sessionStorage.setItem(CALL_KEY, JSON.stringify({ agent, text, at: Date.now() })) } catch { /* no storage */ }
   tell()
 }
+
+const CALL_KEY = 'cc-call-pin'
+const CALL_KEEP_MS = 30 * 1000
+
+/* A call pin set just before the page started over comes back once. */
+try {
+  const kept = JSON.parse(window.sessionStorage.getItem(CALL_KEY) || 'null')
+  window.sessionStorage.removeItem(CALL_KEY)
+  if (kept && Date.now() - kept.at < CALL_KEEP_MS) {
+    pin = {
+      task: { id: 'call', title: kept.text, agent: kept.agent, agent_name: '', source: '' },
+      call: true, to: kept.agent, reopen: false, used: false,
+    }
+  }
+} catch { /* no storage */ }
 
 /* The task to take up again with the next message to this agent, or nothing. */
 export function pinReopens(agent) {
@@ -76,9 +93,14 @@ export function unpin() {
 
 /* The prefix for the next message to this agent, once, or nothing. */
 export function takePrefix(agent) {
-  if (!pin || pin.used || pin.to !== agent) { return '' }
-  pin = { ...pin, used: true }
+  if (!pin || pin.used || pin.to !== agent) { return null }
+  const taken = { ...pin, used: true }
+  pin = taken
   tell()
+  return { pin: taken, text: prefix(taken) }
+}
+
+function prefix(pin) {
   const t = pin.task
   if (pin.call) { return `[About your call to him, which he declined to answer in the chat: ${t.title}]` }
   if (pin.open) { return `[About this line of your OPEN.md, ${t.id}: ${t.title}]` }
@@ -90,10 +112,10 @@ export function takePrefix(agent) {
   return `[About task ${t.id}: ${t.title}]`
 }
 
-/* A send that failed gives the prefix back, so the next try still carries it. */
-export function giveBack(agent) {
-  if (pin && pin.to === agent && pin.used) {
-    pin = { ...pin, used: false }
+/* Only the send that took the pin can clear it or make it available again. */
+export function finishPrefix(about, sent) {
+  if (about && pin === about.pin) {
+    pin = sent ? null : { ...pin, used: false }
     tell()
   }
 }

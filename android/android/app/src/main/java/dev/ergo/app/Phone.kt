@@ -10,12 +10,14 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.AlarmClock
+import android.util.AtomicFile
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.edit
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileNotFoundException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Calendar
@@ -264,7 +266,7 @@ object Phone {
     private fun note(ctx: Context, id: String, r: Result) {
         try {
             val open = PendingIntent.getActivity(
-                ctx, id.hashCode(), Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+                ctx, id.hashCode(), Intent(ctx, ConsoleActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
             )
             val n = NotificationCompat.Builder(ctx, Notices.CHANNEL_DONE)
                 .setSmallIcon(R.drawable.ic_note)
@@ -290,12 +292,8 @@ object Phone {
         try {
             io.execute {
                 try {
-                    val f = queueFile(app)
-                    val lines = (if (f.exists()) f.readLines() else emptyList()).toMutableList()
-                    for (i in items) lines.add(i.toString())
-                    // At most 500: the oldest go first.
-                    val kept = if (lines.size > MAX_QUEUE) lines.takeLast(MAX_QUEUE) else lines
-                    f.writeText(kept.joinToString("\n", postfix = if (kept.isEmpty()) "" else "\n"))
+                    val f = AtomicFile(queueFile(app))
+                    saveQueue(f, (readQueue(f) + items).takeLast(MAX_QUEUE))
                     flushNow(app)
                 } catch (e: Throwable) {
                     Log.w(TAG, "the notification queue failed", e)
@@ -329,22 +327,42 @@ object Phone {
     }
 
     private fun flushNow(ctx: Context) {
-        val f = queueFile(ctx)
-        while (true) {
-            if (!f.exists()) return
-            val lines = f.readLines().filter { it.isNotBlank() }
-            if (lines.isEmpty()) return
-            val batch = lines.take(BATCH)
-            val arr = JSONArray()
-            for (l in batch) arr.put(JSONObject(l))
+        val f = AtomicFile(queueFile(ctx))
+        var items = readQueue(f)
+        while (items.isNotEmpty()) {
+            val batch = items.take(BATCH)
             try {
-                post(Daemon.phone + "/notifications", JSONObject().put("items", arr).toString())
-            } catch (e: Throwable) {
-                Log.i(TAG, "the laptop did not take ${batch.size} notifications, kept for later: $e")
+                post(Daemon.phone + "/notifications", JSONObject().put("items", JSONArray(batch)).toString())
+            } catch (e: Exception) {
+                Log.i(TAG, "the laptop did not take ${batch.size} notifications, kept for later: ${e.javaClass.simpleName}")
                 return
             }
-            val rest = lines.drop(batch.size)
-            f.writeText(rest.joinToString("\n", postfix = if (rest.isEmpty()) "" else "\n"))
+            items = items.drop(batch.size)
+            saveQueue(f, items)
+        }
+    }
+
+    private fun readQueue(file: AtomicFile): List<JSONObject> = try {
+        file.openRead().bufferedReader().useLines { lines ->
+            lines.mapNotNull { line -> try { JSONObject(line) } catch (_: org.json.JSONException) { null } }.toList()
+        }
+    } catch (_: FileNotFoundException) {
+        emptyList()
+    }
+
+    private fun saveQueue(file: AtomicFile, items: List<JSONObject>) {
+        val stream = file.startWrite()
+        try {
+            val writer = stream.bufferedWriter()
+            for (item in items) {
+                writer.write(item.toString())
+                writer.newLine()
+            }
+            writer.flush()
+            file.finishWrite(stream)
+        } catch (e: Exception) {
+            file.failWrite(stream)
+            throw e
         }
     }
 

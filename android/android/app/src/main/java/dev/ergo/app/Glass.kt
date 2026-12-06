@@ -11,7 +11,9 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.drawable.Drawable
+import android.view.Choreographer
 import android.view.View
+import java.util.WeakHashMap
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -31,22 +33,26 @@ class Frost {
         private set
     var glass = GlassDrawable.GLASS   // how dark the tint is once the blur is in
         private set
-    private val hosts = mutableListOf<View>()
+    private val hosts = WeakHashMap<View, Unit>()
     private var startedAt = 0L
+    private val frame = Choreographer.FrameCallback { step() }
 
-    fun attach(v: View) { hosts += v }
+    fun attach(v: View) { hosts[v] = Unit }
 
     fun clear() {
+        Choreographer.getInstance().removeFrameCallback(frame)
         bitmap = null
         edge = null
         mix = 0f
-        hosts.forEach { it.invalidate() }
+        hosts.keys.forEach { it.invalidate() }
     }
 
     fun set(b: Bitmap?, e: Bitmap? = null) {
+        clear()
+        if (b == null) return
         bitmap = b
         edge = e
-        glass = b?.let { tintFor(it) } ?: GlassDrawable.GLASS
+        glass = tintFor(b)
         startedAt = android.os.SystemClock.uptimeMillis()
         step()
     }
@@ -54,8 +60,8 @@ class Frost {
     private fun step() {
         if (bitmap == null) return
         mix = ((android.os.SystemClock.uptimeMillis() - startedAt) / 220f).coerceIn(0f, 1f)
-        hosts.forEach { it.invalidate() }
-        if (mix < 1f) hosts.firstOrNull()?.postOnAnimation { step() }
+        hosts.keys.forEach { it.invalidate() }
+        if (mix < 1f) Choreographer.getInstance().postFrameCallback(frame)
     }
 
     companion object {
@@ -80,7 +86,7 @@ class Frost {
         fun blur(src: Bitmap): Bitmap? = blur(src, 14, 3, 1.7f)
 
         /* The soft edge spreads over half the screen, so the cards' small copy shows its blocks
-           there when the phone scales it up (The owner, 26 Oct: "the bottom blur is weird"). The edge
+           there when the phone scales it up. The edge
            gets a copy four times finer with a wider blur, and no extra colour, so a bright button
            under it stays a faint glow instead of a blob. */
         fun blurEdge(src: Bitmap): Bitmap? = blur(src, 4, 12, 1f)
@@ -197,7 +203,7 @@ class GlassDrawable(
 
 /* The screen behind the bar: a flat dim, and under it the bottom of the screen frosting over
    toward the bar, so the dock and whatever else sits there melt away instead of showing sharp
-   behind the cards (The owner, 26 Oct, picked from three mockups). The top of the screen stays
+   behind the cards (picked from three mockups). The top of the screen stays
    sharp, so he still sees what he is asking about. With no screenshot it is the dim alone. */
 class EdgeDrawable(private val frost: Frost, private val dim: Int) : Drawable() {
     private val shot = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -212,7 +218,7 @@ class EdgeDrawable(private val frost: Frost, private val dim: Int) : Drawable() 
         val b = frost.edge
         if (b != null && frost.mix > 0f) {
             // One pass: the blurred screen, its strength rising down the band. No layer, so there
-            // is no layer edge for the phone to draw as a line (The owner, 26 Oct: "There is a line").
+            // is no layer edge for the phone to draw as a line.
             val key = Triple(b, bounds.width(), bounds.height())
             if (shaderFor != key) {
                 shaderFor = key

@@ -18,25 +18,29 @@ log = logging.getLogger("cc.config")
 
 ROOT = Path(__file__).resolve().parent.parent
 FONTS = ROOT / "fonts"
+HOUSE_ROOT = Path(os.environ.get("PLATFORM_HOUSE_ROOT") or Path.home()).expanduser().resolve()
+SANDBOX = os.environ.get("PLATFORM_SANDBOX") == "1"
+BRAND = os.environ.get("PLATFORM_BRAND", "").strip()
+SANDBOX_PROMPT = ("You run in Proactive Ergo, a sandbox copy. Do not send, post, pay, book or change "
+                  "anything outside this laptop, by any tool or command. Reading the web is fine.")
 
 
 def web_dir(raw):
-    """Which built frontend the console serves, from what PLATFORM_WEB says.
+    """Use the bundled React console by default. An explicit path takes precedence.
 
     A relative value is joined onto the repository root, so PLATFORM_WEB=web-react/dist means
     the same thing from any working directory. An absolute value is taken as it is, which is how
-    a test points the console at a temporary folder.
+    a test points the console at a temporary folder. A source tree without a React build uses web/.
     """
     raw = (raw or "").strip()
     if not raw:
-        return ROOT / "web"
+        build = ROOT / "web-react" / "dist"
+        return build if (build / "index.html").is_file() else ROOT / "web"
     path = Path(raw).expanduser()
     return path if path.is_absolute() else ROOT / path
 
 
-# The old console and the new React one sit side by side, and this variable is the whole rollback
-# story: set it, restart, and the new frontend is up; unset it, restart, and the old one is back.
-# No build step chooses, no file is moved, and nothing has to be undone in a hurry at midnight.
+# PLATFORM_WEB=web selects the legacy console.
 WEB = web_dir(os.environ.get("PLATFORM_WEB", ""))
 
 
@@ -53,9 +57,13 @@ def view_wrapper():
 
 # Agent-authored view modules, one directory per agent: views/<agent id>/view.js
 VIEWS = Path(os.environ.get("PLATFORM_VIEWS", ROOT / "views"))
+if SANDBOX and not VIEWS.resolve().is_relative_to(HOUSE_ROOT):
+    raise ValueError("sandbox PLATFORM_VIEWS must be inside PLATFORM_HOUSE_ROOT")
 
 # Runtime state. Outside the repository in spirit, since the repository becomes public.
 VAR = Path(os.environ.get("PLATFORM_VAR", ROOT / "var"))
+if SANDBOX and not VAR.resolve().is_relative_to(HOUSE_ROOT):
+    raise ValueError("sandbox PLATFORM_VAR must be inside PLATFORM_HOUSE_ROOT")
 AGENTS_FILE = VAR / "agents.json"
 CORDS_FILE = VAR / "cords.json"
 TRANSFER_LOG = VAR / "transfers.jsonl"
@@ -92,6 +100,10 @@ BIND = os.environ.get("PLATFORM_BIND", "0.0.0.0")
 # laptop that is temporarily off the tailnet.
 TOKEN = os.environ.get("PLATFORM_TOKEN", "")
 
+# Extra host names for the console's reverse proxy. List names without ports.
+HOSTS = frozenset(x.strip().lower().rstrip(".") for x in
+                  os.environ.get("PLATFORM_HOSTS", "").split(",") if x.strip())
+
 CLAUDE_BIN = os.environ.get("PLATFORM_CLAUDE_BIN", "claude")
 OPENCODE_BIN = os.environ.get("PLATFORM_OPENCODE_BIN", "opencode")
 
@@ -106,7 +118,10 @@ CODEX_BIN = os.environ.get("PLATFORM_CODEX_BIN", "codex")
 
 # Where Codex keeps its conversations: sessions/YYYY/MM/DD/rollout-<time>-<thread id>.jsonl.
 # The platform reads them and never writes into them.
-CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+CODEX_HOME = Path((os.environ.get("PLATFORM_CODEX_HOME") or os.environ.get("CODEX_HOME") or HOUSE_ROOT / "codex-home") if SANDBOX
+                  else (os.environ.get("CODEX_HOME") or Path.home() / ".codex")).expanduser()
+if SANDBOX and (HOUSE_ROOT == Path.home().resolve() or not CODEX_HOME.resolve().is_relative_to(HOUSE_ROOT)):
+    raise ValueError("sandbox requires a separate PLATFORM_HOUSE_ROOT and clone-local CODEX_HOME")
 # Claude Code's login. live_usage.py reads it to ask Anthropic for the plan limits, and never
 # writes it: Claude Code renews it.
 CLAUDE_CREDS = Path.home() / ".claude" / ".credentials.json"
@@ -140,7 +155,9 @@ HOME_AGENT = (os.environ.get("PLATFORM_HOME_AGENT") or "personal-assistant").str
 
 # The house: the folder the agents' own folders live under. A watch job may watch only inside it,
 # and the Instructions editor lists the CLAUDE.md files found there.
-HOME = Path(os.path.expanduser(os.environ.get("ERGO_HOME") or "~/ergo"))
+HOME = Path(os.environ.get("ERGO_HOME") or (HOUSE_ROOT if SANDBOX else Path.home()) / "ergo").expanduser()
+if SANDBOX and not HOME.resolve().is_relative_to(HOUSE_ROOT):
+    raise ValueError("sandbox ERGO_HOME must be inside PLATFORM_HOUSE_ROOT")
 
 # Register every agent with Remote Control, so each one appears in the operator's own Claude app and
 # at claude.ai/code with its conversation synced both ways. The name given is the agent id, so the
@@ -152,7 +169,7 @@ HOME = Path(os.path.expanduser(os.environ.get("ERGO_HOME") or "~/ergo"))
 #
 # It signs in with the operator's own claude.ai account, and the sessions appear only there.
 # Off by default. Registering every agent puts every one of them in the operator's Claude app, which
-# is not what was wanted: "i don't want every agent to come to me in remote session". Turn it on with
+# is opt-in. Turn it on with
 # PLATFORM_REMOTE_CONTROL=1 when you do, or type /remote-control in the one agent you want.
 REMOTE_CONTROL = os.environ.get("PLATFORM_REMOTE_CONTROL", "0").lower() in (
     "1", "true", "yes", "on")
@@ -162,15 +179,44 @@ REMOTE_CONTROL = os.environ.get("PLATFORM_REMOTE_CONTROL", "0").lower() in (
 # the whole conversation to the cache at twice the input price, so a conversation kept under this
 # costs far less to wake. Empty leaves Claude Code's default.
 AUTOCOMPACT = os.environ.get("PLATFORM_AUTOCOMPACT", "400k").strip()
+# The sizes the chat's Context row offers (a switcher in chat to go past 400k).
+# On the record, autocompact is absent for the house default, one of these for a bigger limit, or
+# false for Claude Code's own, near the full million.
+AUTOCOMPACT_SIZES = ("600k", "800k")
+
+
+def autocompact_for(rec):
+    """The --autocompact value for this agent, or None for Claude Code's own limit."""
+    got = (rec or {}).get("autocompact")
+    if got is False:
+        return None
+    if got in AUTOCOMPACT_SIZES:
+        return got
+    return AUTOCOMPACT or None
 
 # Work, demo and personal. Named here so the console and the record agree. They hide cards from
 # somebody glancing at the screen; they are not a permission, and a hidden agent's jobs still run.
 VIEW_NAMES = ("work", "demo", "personal")
 
+
+def desktop_displays():
+    """One local X server number per house."""
+    displays = {
+        "personal": os.environ.get("PLATFORM_DISPLAY_PERSONAL", ":91"),
+        "work": os.environ.get("PLATFORM_DISPLAY_WORK", ":92"),
+    }
+    if any(not re.fullmatch(r":(?:0|[1-9][0-9]*)", name) for name in displays.values()):
+        raise ValueError("PLATFORM_DISPLAY_PERSONAL and PLATFORM_DISPLAY_WORK need local X display numbers")
+    if displays["personal"] == displays["work"]:
+        raise ValueError("personal and work need different X displays")
+    return displays
+
+
 # How long to wait for an agent's interface to stop drawing before typing into it, and how much
 # silence counts as ready. A resumed session takes seconds to read its conversation back, and text
 # typed into it before then is lost. The cap matters as much as the signal: an interface that keeps
 # painting, or one waiting on a keypress, would otherwise hold a message for ever.
+CODEX_PROMPT_WAIT = 45.0
 PROMPT_WAIT = float(os.environ.get("PLATFORM_PROMPT_WAIT", "8.0"))
 PROMPT_QUIET = float(os.environ.get("PLATFORM_PROMPT_QUIET", "1.5"))
 
@@ -200,6 +246,7 @@ JOB_TIMEOUT = float(os.environ.get("PLATFORM_JOB_TIMEOUT", "900"))
 # and it means a job set for 07:00 fires within ten seconds of it.
 TICK_SECONDS = 10.0
 
+HOUSE_ROOTS = {"personal": str(HOME)}
 # Watch jobs, see watch.py: a job that runs when files change, not at a time. A job may watch only
 # inside these folders, comma separated, and the house is the default. A fresh watch run may read
 # its watched folder only inside the house, see fresh.read_rules.
@@ -228,7 +275,14 @@ FETCH_MAX_BYTES = 5 * 1024 * 1024
 
 # -- agent servers --------------------------------------------------------------
 # Ports handed out from here. Loopback only, and well clear of the console's own 8080.
-PORT_RANGE = (8100, 8199)
+def port_range(raw):
+    match = re.fullmatch(r"\s*(\d+)\s*-\s*(\d+)\s*", raw)
+    if not match or not 1024 <= int(match[1]) <= int(match[2]) <= 65535:
+        raise ValueError("PLATFORM_PORT_RANGE must be low-high within 1024-65535")
+    return int(match[1]), int(match[2])
+
+
+PORT_RANGE = port_range(os.environ.get("PLATFORM_PORT_RANGE", "8100-8199"))
 
 # A server that dies is restarted, up to this many times inside the window, and then left down
 # with a Telegram sent. Without a cap, a server that fails at startup restarts for ever and the
@@ -255,6 +309,13 @@ TELEGRAM_ALERTS = os.environ.get("PLATFORM_TELEGRAM_ALERTS", "").strip().lower()
 # Telegram refuses a message longer than 4096 characters. 4000 leaves room for the marker that
 # says a reply was cut into pieces.
 TELEGRAM_CHUNK = 4000
+
+
+def mail_token_file():
+    """The file containing the owner's Gmail authorization."""
+    return Path(os.environ.get("PLATFORM_GMAIL_TOKEN") or os.environ.get("PLATFORM_MAIL_TOKEN_FILE")
+                or VAR / "mail" / "gmail-token.json").expanduser()
+
 
 # -- the voice front desk -------------------------------------------------------
 # The owner talks to a British voice that knows what the fleet is doing. The model runs at
@@ -377,7 +438,7 @@ VOICE_TURN_GAP_MS = int(float(os.environ.get("PLATFORM_VOICE_TURN_GAP_MS", "2500
 # root they sit under: a secrets file inside home is still a secrets file.
 VOICE_READ_ROOTS = tuple(
     os.path.normpath(os.path.expanduser(part.strip()))
-    for part in os.environ.get("PLATFORM_VOICE_READ_ROOTS", str(Path.home())).split(",")
+    for part in os.environ.get("PLATFORM_VOICE_READ_ROOTS", str(HOUSE_ROOT)).split(",")
     if part.strip())
 
 # How many turns of the call log go into the backend briefing at the start of every call. This
@@ -407,7 +468,8 @@ ASKCHECK = os.environ.get("PLATFORM_ASKCHECK", "1") != "0"
 TYPESAFE_TIMEOUT = float(os.environ.get("PLATFORM_TYPESAFE_TIMEOUT", "12"))
 
 # Tailscale hands out addresses from these ranges and nothing else does.
-TAILNET = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+# RFC 6598 shared address space and the Tailscale IPv6 range.
+TAILNET = (ipaddress.IPv4Network((0x64400000, 10)), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 LOOPBACK = (ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("::1/128"))
 
 
@@ -575,6 +637,42 @@ def default_page(agent_id):
                 return p["slug"]
         log.warning("%s asked for default page %r, which it has not written", agent_id, wanted)
     return available[0]["slug"]
+
+
+# -- genui: elements an agent draws in the chat -------------------------------------------
+# i hope genui is like a folder, agents can make elems. One file is
+# one element. An agent's own live in views/<agent>/genui/; views/genui/ is shared, and any agent
+# may draw what is there. Its own wins on a clash, so an agent can try a change before sharing it.
+GENUI_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
+
+
+def genui_dirs(agent_id):
+    """Where an agent's elements are looked for, its own folder first."""
+    return [VIEWS / agent_id / "genui", VIEWS / "genui"]
+
+
+def genui_file(agent_id, name):
+    """The element's file, or None. The name never becomes a path unless it is a plain word."""
+    if not GENUI_NAME.match(name or "") or not re.match(r"^[a-z0-9-]+$", agent_id or ""):
+        return None
+    for d in genui_dirs(agent_id):
+        f = d / f"{name}.js"
+        if f.is_file():
+            return f
+    return None
+
+
+def genui_list(agent_id):
+    """Every element this agent may draw: {name: "own" or "shared"}, its own winning."""
+    found = {}
+    for where, d in zip(("own", "shared"), genui_dirs(agent_id)):
+        try:
+            for f in sorted(d.iterdir()):
+                if f.suffix == ".js" and GENUI_NAME.match(f.stem):
+                    found.setdefault(f.stem, where)
+        except OSError:
+            pass
+    return found
 
 
 def page_file(agent_id, slug):

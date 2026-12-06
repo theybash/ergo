@@ -26,6 +26,7 @@ object FullNotice {
     private const val ID = 14
     const val EXTRA_TITLE = "notice_title"
     const val EXTRA_TEXT = "notice_text"
+    const val EXTRA_KIND = "notice_kind"
 
     fun show(ctx: Context, title: String, text: String) {
         val app = ctx.applicationContext
@@ -70,6 +71,13 @@ class NoticeScreen : Activity() {
         FullNotice.clear(this)
         val title = intent?.getStringExtra(FullNotice.EXTRA_TITLE) ?: "Ergo"
         val text = intent?.getStringExtra(FullNotice.EXTRA_TEXT) ?: ""
+        // A reminder gets the reminder card, with its box to answer the agent.
+        if (intent?.getStringExtra(FullNotice.EXTRA_KIND) == "REMINDER") {
+            window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            setContentView(ReminderOverlay.card(this, title, intent?.getStringExtra(Notices.EXTRA_NAME).orEmpty(), text,
+                intent?.getStringExtra(ReminderNotes.EXTRA_ID).orEmpty(), close = { finish() }, wantKeys = {}))
+            return
+        }
         val serif = androidx.core.content.res.ResourcesCompat.getFont(this, R.font.instrument_serif_regular)
         val sans = androidx.core.content.res.ResourcesCompat.getFont(this, R.font.inter_medium)
         val root = LinearLayout(this).apply {
@@ -79,7 +87,7 @@ class NoticeScreen : Activity() {
             setPadding(dp(28f).toInt(), dp(140f).toInt(), dp(28f).toInt(), dp(56f).toInt())
         }
         root.addView(TextView(this).apply {
-            this.text = "NOTICE"; textSize = 12f; setTextColor(Color.parseColor("#6F6964")); typeface = sans
+            this.text = intent?.getStringExtra(FullNotice.EXTRA_KIND) ?: "NOTICE"; textSize = 12f; setTextColor(Color.parseColor("#6F6964")); typeface = sans
             gravity = Gravity.CENTER; letterSpacing = 0.18f
         })
         root.addView(TextView(this).apply {
@@ -95,9 +103,18 @@ class NoticeScreen : Activity() {
         root.addView(TextView(this).apply {
             this.text = "OK"; textSize = 17f; setTextColor(bg); typeface = sans; gravity = Gravity.CENTER
             background = android.graphics.drawable.GradientDrawable().apply { cornerRadius = dp(32f); setColor(mint) }
-            setOnClickListener { finish() }
+            setOnClickListener { done() }
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(64f).toInt()))
         setContentView(root)
+    }
+
+    /* OK on a reminder dismisses it everywhere: the shade, and the daemon's copy. */
+    private fun done() {
+        intent?.getStringExtra(ReminderNotes.EXTRA_ID)?.takeIf { it.isNotBlank() }?.let { id ->
+            getSystemService(NotificationManager::class.java).cancel("brief:$id", Notices.NOTE)
+            ReminderNotes.record(this, id, "dismissed")
+        }
+        finish()
     }
 
     /* A newer notice while this one shows: it takes its place. */

@@ -38,6 +38,14 @@ from commandcenter import (agentcall, broker, live_usage, browsers, phone, clock
                            fresh, inbox, mailbox, memory, registry, servers, status, tasks,
                            telegram, usage, voice, watch)
 
+# The daemon's environment carries the live Telegram bot token, and a test run inherits it. Each
+# Case blanks it in setUp, but its cleanup put the real one back, and a bridge a test had started
+# then polled his real bot for the rest of the run (9 Nov 2026: about 400 polls in one run, each a
+# 409 Conflict in prod's log, any of which could have taken a message meant for prod). So the live
+# values never reach the tests at all.
+config.TELEGRAM_TOKEN = ""
+config.TELEGRAM_OPERATOR = ""
+
 STATEFUL = (registry, mailbox, status, cords, broker, cron, servers, telegram, voice,
             usage, memory, inbox, phone, agentcall, tasks, watch, live_usage)
 
@@ -57,8 +65,8 @@ class Case(unittest.TestCase):
         self._real = {name: getattr(config, name) for name in
                       ("VAR", "VIEWS", "AGENTS_FILE", "CORDS_FILE", "TRANSFER_LOG",
                        "PRICES_FILE", "STATUS_FILE", "JOBS_FILE", "JOB_LOG", "SHOWN_DIR", "PORTS_FILE",
-                       "TELEGRAM_FILE", "FETCH_TIMEOUT", "FETCH_MAX_BYTES", "WAKE_AT_ONCE",
-                       "SERVER_RESTARTS", "TELEGRAM_TOKEN", "TELEGRAM_OPERATOR",
+                       "TELEGRAM_FILE", "PHONE_DIR", "FETCH_TIMEOUT", "FETCH_MAX_BYTES", "WAKE_AT_ONCE",
+                       "SERVER_RESTARTS", "TELEGRAM_TOKEN", "TELEGRAM_OPERATOR", "TELEGRAM_ALERTS",
                        "PROMPT_WAIT", "PROMPT_QUIET", "REMOTE_CONTROL", "PROJECTS", "WEB",
                        "VOICE_DIR", "OPENAI_KEY", "VOICE_MODEL", "VOICE_BACKEND", "VOICE_NAME",
                        "VOICE_DAILY_MINUTES", "VOICE_SESSION_MINUTES", "VOICE_CONFIRM_SECONDS",
@@ -82,6 +90,7 @@ class Case(unittest.TestCase):
         # phone. A test that wants Telegram sets its own and replaces the transport.
         config.TELEGRAM_TOKEN = ""
         config.TELEGRAM_OPERATOR = ""
+        config.TELEGRAM_ALERTS = False
         # Nor does any test start a real claude, which would spend real money. A test that wants
         # one points this at its own fake, as the chat tests do.
         config.CLAUDE_BIN = str(self.dir / "no-claude-in-tests")
@@ -225,7 +234,7 @@ class FakeFleet:
     def install(self, case):
         real = (cords.ask, broker.awake, broker.sleep, broker.start, fresh.run)
 
-        def ask(agent_id, prompt, timeout=300.0):
+        def ask(agent_id, prompt, timeout=300.0, cancel_held=False):
             with self._lock:
                 self.inside += 1
                 self.peak = max(self.peak, self.inside)

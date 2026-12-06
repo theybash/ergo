@@ -1,5 +1,5 @@
 """The front desk owns his task list: asks done, move or drop, and asks once about tasks that look like
-one (The owner, 18 October 2026). The list stays out of the opening; he reads it when asked."""
+one. The list stays out of the opening; he reads it when asked."""
 
 from commandcenter import clock, tasks, voice
 from tests import test_voice

@@ -58,6 +58,18 @@ class Ring(Case):
         inbox.tick()
         self.assertEqual(inbox.ringing()["id"], ring["id"])
 
+    def test_decline_or_call_me_back_sends_no_missed_call(self):
+        """He answered the ring, so a "missed call" line a minute later was untrue."""
+        inbox.add("a1", "Urgent thing.", urgency="urgent")
+        ring = inbox.ringing()
+        inbox.decline(ring["id"])
+        inbox.add("a2", "Second urgent thing.", urgency="urgent")
+        other = inbox.ringing()
+        inbox.callback(other["id"])
+        inbox._telegram_if_unanswered(ring["id"], ring)
+        inbox._telegram_if_unanswered(other["id"], other)
+        self.assertEqual(self.sent, [])
+
     def test_urgent_is_read_first(self):
         inbox.add("a1", "Today thing.", urgency="today")
         inbox.add("a2", "Urgent thing.", urgency="urgent")

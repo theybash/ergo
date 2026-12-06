@@ -46,6 +46,26 @@ def side_of(rec):
     return SIDE
 
 
+def same_side(caller_id, owner_id=None, side=None):
+    """The work/personal wall for jobs, tasks and alarms. caller_id is the agent asking; None is
+    the console, which sees both sides. The thing's side is given, or comes from its owner agent.
+    An unknown caller, or a thing with no known side, passes as before."""
+    me = registry.get(caller_id) if caller_id else None
+    if not me:
+        return True
+    if side is None and owner_id:
+        rec = registry.get(owner_id)
+        side = side_of(rec) if rec else None
+    return side is None or side == side_of(me)
+
+
+def wall(caller_id, owner_id=None, side=None):
+    """same_side, or a PermissionError with a short plain sentence."""
+    if not same_side(caller_id, owner_id, side):
+        theirs = side or side_of(registry.get(owner_id))
+        raise PermissionError(f"that belongs to the {theirs} side")
+
+
 def _dir():
     d = config.VAR / "vault"
     d.mkdir(parents=True, exist_ok=True)
@@ -279,23 +299,42 @@ def _origin(url):
 FIELDS = """(() => {
   const vis = e => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
     return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && !e.disabled }
+  for (const e of document.querySelectorAll('[data-ergo-user],[data-ergo-otp],[data-ergo-pw]')) {
+    for (const marker of ['data-ergo-user', 'data-ergo-otp', 'data-ergo-pw']) e.removeAttribute(marker)
+  }
   const all = [...document.querySelectorAll('input')].filter(vis)
   const pw = all.find(e => e.type === 'password')
-  const before = pw ? all.slice(0, all.indexOf(pw)) : all
-  const user = before.reverse().find(e => /^(email|text|tel)$/.test(e.type) && !e.value)
-    || all.find(e => e.autocomplete === 'username')
-    || (!pw && all.find(e => /^(email|text|tel)$/.test(e.type) && /user|mail|login|phone|id/i.test(e.name + e.id + e.placeholder + e.autocomplete)))
+  const before = pw ? all.slice(0, all.indexOf(pw)) : all.slice()
+  const words = e => [e.name, e.id, e.placeholder, e.autocomplete, e.getAttribute('aria-label')].join(' ')
+  // A search box never gets the user name.
+  const searchy = e => e.type === 'search' || !!e.closest('[role=search]')
+    || /search/i.test([e.name, e.id, e.placeholder].join(' ')) || /^q$/i.test(e.name) || /^q$/i.test(e.id)
+  const textish = e => /^(email|text|tel)$/.test(e.type) && !e.value && !searchy(e)
+  const userish = e => textish(e) && (e.type === 'email' || /username|email/.test(e.autocomplete)
+    || /user|uname|mail|login|phone|identifier|account|acct|customer|member|(^|[^a-z])id([^a-z]|$)/i.test(words(e)))
+  // Named like a user name before the password, then one marked username anywhere, then the
+  // nearest plain text box before the password.
+  const user = before.slice().reverse().find(userish)
+    || all.find(e => e.autocomplete === 'username' && !e.value && !searchy(e))
+    || (pw && before.slice().reverse().find(textish))
   const otp = all.find(e => e.autocomplete === 'one-time-code' || /otp|totp|2fa|mfa|verification|code/i.test(e.name + e.id + e.placeholder))
-  if (pw) pw.setAttribute('data-ergo-secret', '1')
+  if (pw) { pw.setAttribute('data-ergo-pw', '1'); pw.setAttribute('data-ergo-secret', '1') }
   return { pw: !!pw, user: !!user, otp: !!otp && !pw,
            marks: [user && (user.setAttribute('data-ergo-user', '1'), 1), otp && (otp.setAttribute('data-ergo-otp', '1'), 1)] }
 })()"""
 
 
-def _fill(b, selector, text):
+def _fill(b, selector, text, origin, secret=False):
+    # The site is checked again right before each field: a page can move between two fields.
+    url = b.page("Runtime.evaluate", {"expression": "location.href", "returnByValue": True})["result"].get("value") or ""
+    if _origin(url) != origin:
+        raise RuntimeError(f"the page is now {urllib.parse.urlsplit(url).hostname}, not the site this "
+                           "login was saved for, so nothing more was typed. Ask the owner to take over.")
     node = b.page("Runtime.evaluate", {"expression": f"document.querySelector('{selector}')"})["result"]
     if not node.get("objectId"):
         return False
+    if secret:
+        b.protect_field(node["objectId"])
     b.page("DOM.focus", {"objectId": node["objectId"]})
     b.type_text(text)
     return True
@@ -308,7 +347,12 @@ def login(agent, title):
     s = _secret(agent, title)
     if not s["url"]:
         raise RuntimeError("that login has no site address saved, so it is never typed anywhere")
-    b = browsers.get(agent)
+    # The agent's other browser steps wait until this ends, so none can move the page mid-login.
+    with browsers.steps(agent):
+        return _login(agent, title, s, browsers.get(agent))
+
+
+def _login(agent, title, s, b):
     if b.control:
         raise RuntimeError("The owner has control of the browser right now.")
     b.used = clock.now()
@@ -316,13 +360,15 @@ def login(agent, title):
     def here():
         return b.page("Runtime.evaluate", {"expression": "location.href", "returnByValue": True})["result"].get("value") or ""
 
+    site = _origin(s["url"])
     # Not on the site yet: go to the saved login page. Anywhere else, never type.
-    if _origin(here()) != _origin(s["url"]):
+    if _origin(here()) != site:
         since = time.monotonic()
         b.page("Page.navigate", {"url": s["url"]})
         b.wait_load(since)
         time.sleep(0.8)
     steps = []
+    typed_secrets = [s["password"]]
     for _ in range(3):
         url = here()
         if _origin(url) != _origin(s["url"]):
@@ -331,15 +377,23 @@ def login(agent, title):
         f = b.page("Runtime.evaluate", {"expression": FIELDS, "returnByValue": True})["result"].get("value") or {}
         since = time.monotonic()
         if f.get("pw"):
+            if "password" in steps:
+                break
             if f.get("user") and s["user"]:
-                _fill(b, "[data-ergo-user]", s["user"])
-            _fill(b, "[data-ergo-secret]", s["password"])
+                _fill(b, "[data-ergo-user]", s["user"], site)
+            _fill(b, "[data-ergo-pw]", s["password"], site, secret=True)
             steps.append("password")
         elif f.get("otp") and s["totp"]:
-            _fill(b, "[data-ergo-otp]", code(s["totp"]))
+            if "code" in steps:
+                break
+            otp = code(s["totp"])
+            typed_secrets.append(otp)
+            _fill(b, "[data-ergo-otp]", otp, site, secret=True)
             steps.append("code")
-        elif f.get("user") and s["user"] and "user" not in steps:
-            _fill(b, "[data-ergo-user]", s["user"])
+        # The user name goes in before any password or code, never after: the page a login
+        # lands on can have an empty "Member ID" box that looks like one.
+        elif f.get("user") and s["user"] and not {"user", "password", "code"} & set(steps):
+            _fill(b, "[data-ergo-user]", s["user"], site)
             steps.append("user")
         else:
             break
@@ -351,7 +405,13 @@ def login(agent, title):
                                          "!!document.querySelector('input[type=password]')]",
                                          "returnByValue": True})["result"].get("value") or ["", "", False]
     log.info("vault: %s used the login %s (%s)", agent, title, ", ".join(steps) or "nothing to fill")
-    return {"filled": steps, "url": after[0], "title": after[1],
+    def safe(value):
+        text = str(value or "")
+        decoded = urllib.parse.unquote(text)
+        return "" if any(secret and (secret in text or secret in decoded)
+                         for secret in typed_secrets) else text
+
+    return {"filled": steps, "url": safe(after[0]), "title": safe(after[1]),
             "still_asking_for_a_password": bool(after[2]),
             "note": "Take a snapshot to see where you are. If the site asks for anything else, "
                     "use browser_handoff and the owner will finish it."}

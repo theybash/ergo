@@ -2,21 +2,25 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './styles/app.css'
 import App from './App.jsx'
+import DiagnosisReady from './shell/DiagnosisReady.jsx'
+import { installDiagnosis } from './shell/diagnosis'
 import { installAwayReload } from './shell/awayReload'
 import './styles/embed.css'
 
 /* Inside Ergo Launcher's chat drawer (?embed=1): only the screen, no top bar and no tab bar. The
    launcher adds "glass" while the drawer is part way open, so home shows through, and takes it
-   off when he drags it all the way up (from user feedback: "it should become the full chat
-   with no transparent background"). */
+   off when he drags it all the way up. */
 if (new URLSearchParams(window.location.search).has('embed')) {
   document.documentElement.classList.add('embed')
 }
 window.ccGlass = function (on) { document.documentElement.classList.toggle('glass', !!on) }
 
+// Phone diagnosis: fixed page events and numbers only. See shell/diagnosis.js.
+installDiagnosis()
+
 createRoot(document.getElementById('root')).render(
   <StrictMode>
-    <App />
+    <DiagnosisReady><App /></DiagnosisReady>
   </StrictMode>,
 )
 

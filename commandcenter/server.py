@@ -13,11 +13,13 @@ publish and another thing to forget.
 
 import base64
 import gzip
+import ipaddress
 import json
 import mimetypes
 import os
 import queue
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -25,9 +27,9 @@ import traceback
 import zlib
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import (reads, broker, calm, quiet, config, cords, cron, data, fetch, files, health, inbox,
+from . import (reads, broker, calm, proactive, quiet, config, cords, cron, data, fetch, files, health, inbox,
                judge, live, mailbox, memory, network, recruits, registry, servers, status, tasks,
                transcript, untrusted, usage, voice)
 from .ws import WebSocket, is_upgrade
@@ -130,7 +132,12 @@ hub = EventHub()
 
 
 def _health_loop():
+    from . import memory_guard
     while True:
+        try:
+            memory_guard.check()
+        except Exception:
+            memory_guard.log.exception("memory guard could not check available memory")
         try:
             if hub.wants("health"):
                 hub.publish("health", health.snapshot(), topic="health")
@@ -187,10 +194,11 @@ def phone_digest(state):
     """Only what the phone's notices compare between one moment and the next: who is working and
     the line each agent last said, each job's last run, the open asks, the front desk's briefs, and the
     phone's own commands. A few KB, sent whole when any of it changes."""
-    from . import phone
+    from . import focus, phone
     # The voice tool's own list, without the tool call: that writes a log line each time.
     asks = voice._pending_asks()
     waiting = inbox.listing().get("waiting") or []
+    names = {a["id"]: a.get("name") or "" for a in state.get("agents") or [] if a.get("id")}
     return {
         "agents": {a["id"]: [bool(a.get("working")), " ".join((a.get("last_message") or "").split())[:120]]
                    # Not delegates: they work for their parent, so a
@@ -199,10 +207,13 @@ def phone_digest(state):
         "jobs": {j["id"]: [j.get("last_fire") or 0, j.get("last_outcome") or "", j.get("agent") or ""]
                  for j in state.get("jobs") or []},
         "asks": asks if isinstance(asks, list) else [],
+        # The name he gave the agent rides along, so the phone says "Nova", not "creator".
         "briefs": [{"id": i.get("id"), "agent": i.get("agent"), "urgency": i.get("urgency"),
-                    "text": i.get("text"), "kind": i.get("kind") or "", "added": i.get("added") or 0}
+                    "name": names.get(i.get("agent")) or "",
+                    "text": i.get("text"), "task": i.get("task") or "", "kind": i.get("kind") or "", "added": i.get("added") or 0}
                    for i in waiting if not (i.get("ask") or i.get("job"))],
         "commands": phone.commands()["commands"],
+        "focus": focus.phone_rules(),
         # An urgent item: the phone rings while this is here, under the name the owner gave the agent.
         "ring": _ring_named(inbox.ringing()),
     }
@@ -236,6 +247,7 @@ class Feed:
         self.state = None
         self.digest = None
         self.version = 0
+        self.phone_version = 0
 
     def poke(self):
         self.woken.set()
@@ -244,30 +256,29 @@ class Feed:
         """The whole state and the phone digest as the last look saw them, looked at now."""
         self.look()
         with self.lock:
-            return self.version, self.state, self.digest
+            return self.version, self.state, self.phone_version, self.digest
 
     def look(self):
-        wants_state, wants_phone = hub.wants("state"), hub.wants("phone")
-        if not (wants_state or wants_phone):
-            with self.lock:
-                self.state = self.digest = None
-            return
-        new = full_state(with_health=False)
-        new.pop("server_time", None)
-        digest = phone_digest(new) if wants_phone else None
         with self.lock:
+            wants_state, wants_phone = hub.wants("state"), hub.wants("phone")
+            if not (wants_state or wants_phone):
+                self.state = self.digest = None
+                return
+            # A stream opening and the background poll can both ask for a look. Read and publish
+            # in the same order so an earlier sample cannot get a later version.
+            new = full_state(with_health=False)
+            new.pop("server_time", None)
+            digest = phone_digest(new) if wants_phone else None
             old, self.state = self.state, new
             diff = state_diff(old, new) if old is not None else None
             if diff:
                 self.version += 1
                 diff["v"] = self.version
-            said = digest if digest is not None and digest != self.digest else None
-            if digest is not None:
+                hub.publish("state", diff, topic="state")
+            if digest is not None and digest != self.digest:
                 self.digest = digest
-        if diff:
-            hub.publish("state", diff, topic="state")
-        if said is not None:
-            hub.publish("phone", said, topic="phone")
+                self.phone_version += 1
+                hub.publish("phone", (self.phone_version, digest), topic="phone")
         if old is not None:
             _stopped_working(old, new)
 
@@ -347,7 +358,7 @@ def agent_view(rec):
         # Asked of Claude Code, which knows, rather than guessed from recent output. An agent
         # thinking quietly for thirty seconds used to read as idle. The fallback is whichever
         # engine is running, because in chat mode there is no terminal to fall back to.
-        "working": live.working(rec, term or broker.chat(rec["id"])),
+        "working": live.console_working(rec, term or broker.chat(rec["id"])),
         "pid": term.pid if term and term.alive() else None,
         "watchers": term.snapshot()["watchers"] if term and term.alive() else 0,
         # The terminal's own size, which is the smallest attached screen. Worth showing because a
@@ -362,6 +373,8 @@ def agent_view(rec):
         "read_at": reads.read_at(rec["id"]),
         "tokens": facts["tokens"],
         "context_tokens": facts["context_tokens"],
+        "context_now": facts.get("context_now", 0),
+        "context_window": max(facts.get("context_window", 0), facts.get("context_now", 0)),
         "cost_usd": facts["cost_usd"],
         # Every screen the agent has written, not just one. The console draws a tab per page, so
         # the navigation stays the platform's and each page stays the agent's.
@@ -398,10 +411,28 @@ def full_state(with_health=True):
         "inbox": inbox.summary(),
         # Calm mode, for anxious days: every agent and the phone can read it here.
         "calm": calm.on(),
+        # Proactive mode: the agents he switched to it, by id.
+        "proactive": proactive.state()["agents"],
         # Quiet time, for a nap: when it ends, or null.
         "quiet": quiet.until(),
         "server_time": time.time(),
     }
+
+
+def restart_state():
+    """Work that a restart would interrupt, including work absent from the console."""
+    from . import fresh
+
+    agents = []
+    for rec in registry.all(include_hidden=True):
+        agent_id = rec["id"]
+        engine = broker.get(agent_id) or broker.chat(agent_id)
+        working = bool((engine and engine.working()) or live.console_working(rec, engine))
+        agents.append({"id": agent_id, "working": working})
+    jobs = {job["id"] for job in cron.all() if job["running"]}
+    jobs.update(status.snapshot()["running_jobs"])
+    jobs.update(f"fresh:{pid}" for pid in fresh.process_roots())
+    return {"agents": agents, "jobs": [{"id": job_id, "running": True} for job_id in sorted(jobs)]}
 
 
 # -- handler ----------------------------------------------------------------------
@@ -443,6 +474,7 @@ def for_display(text):
 AGENT_PATH = re.compile(r"^/api/agents/([a-z0-9-]+)(?:/(\w+))?$")
 WS_PATH = re.compile(r"^/ws/agent/([a-z0-9-]+)$")
 BROWSER_WS = re.compile(r"^/ws/browser/([a-z0-9-]+)$")
+DESKTOP_WS = re.compile(r"^/ws/desktop/([a-z0-9-]+)$")
 BROWSER_PATH = re.compile(r"^/api/browser/([a-z0-9-]+)/(\w+)$")
 CORD_PATH = re.compile(r"^/api/cords/([a-f0-9]+)/(\w+)$")
 JOB_PATH = re.compile(r"^/api/jobs/([a-f0-9]+)(?:/(\w+))?$")
@@ -450,6 +482,11 @@ JOB_PATH = re.compile(r"^/api/jobs/([a-f0-9]+)(?:/(\w+))?$")
 # a filename: this pattern routes, it does not decide.
 DATA_PATH = re.compile(r"^/api/data/([a-z0-9-]+)/([A-Za-z0-9._-]+)$")
 VIEW_PATH = re.compile(r"^/view/([a-z0-9-]+)/([a-z0-9-]*)/?$")
+GENUI_PATH = re.compile(r"^/genui/([a-z0-9-]+)/([a-z0-9][a-z0-9-]*)/?$")
+GENUI_LIST = re.compile(r"^/api/agents/([a-z0-9-]+)/genui$")
+THREAD_SIGNALS = re.compile(r"^/api/agents/([a-z0-9-]+)/threads/signals$")
+THREADS_PATH = re.compile(r"^/api/agents/([a-z0-9-]+)/threads(?:/(t[0-9a-f]{6}))?$")
+THREAD_MESSAGES = re.compile(r"^/api/agents/([a-z0-9-]+)/threads/(t[0-9a-f]{6})/messages$")
 # The filename is matched loosely here and resolved against a listing later, so this pattern is a
 # router rather than a security check. The check is that the name must already be a file.
 FILE_PATH = re.compile(r"^/file/([a-z0-9-]+)/(.+)$")
@@ -479,11 +516,24 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass    # the access log is noise; failures are printed where they happen
 
+    def parse_request(self):
+        # Phone diagnosis: the handler's own time goes back as Server-Timing on every JSON reply,
+        # so the page can tell a slow daemon from a slow road (docs/diagnosis.md).
+        ready = super().parse_request()
+        self._diagnosis_started = time.monotonic()
+        return ready
+
     # -- plumbing ---------------------------------------------------------------
 
     @property
     def peer(self):
         return self.client_address[0]
+
+    def loopback_peer(self):
+        return self.peer == "::1" or self.peer.startswith(("127.", "::ffff:127."))
+
+    def has_agent_header(self):
+        return "X-Platform-Agent" in self.headers or "X-Agent" in self.headers
 
     def allowed(self):
         """The door. The tailnet is the authentication.
@@ -492,12 +542,87 @@ class Handler(BaseHTTPRequestHandler):
         header, which the caller writes. A token is honoured too, for running the console on a
         laptop that is temporarily off the tailnet.
         """
+        self.refusal = "not on the tailnet"
+        if not self.console_host():
+            self.refusal = "this host is not a console address"
+            return False
+        if not self.console_origin():
+            self.refusal = "a request from another site is refused"
+            return False
+        if self.has_agent_header() and self.from_console():
+            self.refusal = "agent headers are accepted only on direct local connections"
+            # The request body is still on the socket.
+            self.close_connection = True
+            return False
         if config.on_tailnet(self.peer):
             return True
         if config.TOKEN:
             sent = self.headers.get("Authorization", "")
             return sent == f"Bearer {config.TOKEN}"
         return False
+
+    def console_host(self):
+        raw = (self.headers.get("Host") or "").strip().lower()
+        if not raw:
+            return self.request_version == "HTTP/1.0"
+        try:
+            address = urlparse("//" + raw)
+            if address.netloc != raw or address.username or address.password or not address.hostname:
+                return False
+            _ = address.port
+            name = address.hostname.rstrip(".")
+        except ValueError:
+            return False
+        if (name in config.HOSTS or name.endswith(".localhost")
+                or re.fullmatch(r"[a-z0-9][a-z0-9-]*", name)):
+            return True
+        try:
+            ipaddress.ip_address(name)
+            return True
+        except ValueError:
+            local = socket.gethostname().lower().split(".", 1)[0]
+            return name.endswith(".ts.net") and name.split(".", 1)[0] == local
+
+    def console_origin(self):
+        if is_upgrade(self.headers):
+            return self.same_origin_request(scheme=self.console_scheme(), require_origin=True)
+        if self.command in ("GET", "HEAD"):
+            return True
+        return self.same_origin_request()
+
+    def console_scheme(self):
+        # The daemon serves plain HTTP. Tailscale Serve terminates HTTPS on this laptop.
+        if self.loopback_peer() and self.from_console():
+            return self.headers.get("X-Forwarded-Proto") or "https"
+        return "http"
+
+    def same_origin_request(self, scheme=None, require_origin=False):
+        site = (self.headers.get("Sec-Fetch-Site") or "").lower()
+        if site and site not in ("same-origin", "none"):
+            return False
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return not require_origin
+        try:
+            source = urlparse(origin)
+        except ValueError:
+            return False
+        return (source.scheme in ("http", "https")
+                and (scheme is None or source.scheme == scheme)
+                and source.netloc.lower() == self.headers.get("Host", "").strip().lower()
+                and not (source.path or source.params or source.query or source.fragment))
+
+    def console_page(self, scheme):
+        # Same-origin EventSource often omits Origin. Older browsers send a Referer instead
+        # of Fetch Metadata. An opaque or explicitly foreign Origin has already been refused.
+        if "Origin" in self.headers or self.headers.get("Sec-Fetch-Site") == "same-origin":
+            return True
+        try:
+            source = urlparse(self.headers.get("Referer", ""))
+        except ValueError:
+            return False
+        return (source.scheme == scheme
+                and source.netloc.lower() == self.headers.get("Host", "").strip().lower())
 
     def outside_mcp(self):
         """The MCP server for outside agents: JSON-RPC over HTTP POST, one answer per request.
@@ -523,10 +648,16 @@ class Handler(BaseHTTPRequestHandler):
         extra = {"Mcp-Session-Id": me["session"]} if me.get("new_session") else None
         return self.send_json(answers if isinstance(msg, list) else answers[0], headers=extra)
 
+
     def send_json(self, obj, code=200, headers=None):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        if getattr(self, "close_connection", False):
+            self.send_header("Connection", "close")
+        started = getattr(self, "_diagnosis_started", None)
+        if started is not None:
+            self.send_header("Server-Timing", f"ergo;dur={max(0, time.monotonic() - started) * 1000:.2f}")
         for name, value in (headers or {}).items():
             self.send_header(name, value)
         # Compressed when it is worth it. The fleet state is 79 KB as text and about 23 KB
@@ -557,8 +688,33 @@ class Handler(BaseHTTPRequestHandler):
 
         Tailscale's HTTPS proxy connects from loopback too, and it says so in these headers. An
         agent calling the daemon directly comes on loopback without them."""
-        proxied = self.headers.get("X-Forwarded-For") or self.headers.get("Tailscale-User-Login")
-        return bool(proxied) or not self.peer.startswith(("127.", "::1", "::ffff:127."))
+        if not self.loopback_peer():
+            return True
+        return bool(self.headers.get("X-Forwarded-For") or self.headers.get("Tailscale-User-Login"))
+
+    def caller(self, fallback=None):
+        """The agent behind this request, for the work/personal wall (vault.same_side). None for
+        the console, which sees both sides. The tools send X-Platform-Agent; older tool processes
+        name themselves in the body, which the route passes as fallback."""
+        if self.from_console():
+            return None
+        return self.headers.get("X-Platform-Agent") or fallback or None
+
+    def agent_actor(self, requested):
+        """A tool acts under the same agent id it sent with its request."""
+        if self.from_console():
+            raise PermissionError("agent requests require a direct local connection")
+        caller = self.headers.get("X-Platform-Agent")
+        if caller and requested and caller != requested:
+            raise PermissionError("an agent can only use this tool in its own name")
+        return caller or requested
+
+    def job_wall(self, job_id):
+        """PermissionError when the caller is on the other side of the job's agent."""
+        from . import vault
+        job = cron.get(job_id)
+        if job:
+            vault.wall(self.caller(), job.get("agent"))
 
     def send_text(self, text, code=200, ctype="text/plain; charset=utf-8", extra=None):
         body = text.encode() if isinstance(text, str) else text
@@ -570,14 +726,51 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    # The largest real body is an upload: a call recording piece, a voice note, a photo. A
+    # Content-Length of 4 GB was read into memory whole, and -1 read until the client closed.
+    MAX_BODY = 64 << 20
+
     def body_json(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        if not n:
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if n == 0:
+            return {}
+        if n < 0 or n > self.MAX_BODY:
+            # Nothing is read, so the rest of this connection cannot be trusted either.
+            self.close_connection = True
             return {}
         try:
             return json.loads(self.rfile.read(n))
         except Exception:
             return {}
+
+    def diagnosis_reader(self, console_only=False):
+        """Phone diagnosis: the console, or a registered personal agent when reading. The side
+        check is in diagnosis.listing; work agents never read this store."""
+        actor = self.headers.get("X-Platform-Agent", "")
+        if actor:
+            if console_only or not registry.get(actor):
+                raise PermissionError("this route requires the console" if console_only else "unknown agent")
+            return actor
+        if not self.from_console():
+            raise PermissionError("a console or registered agent is required")
+        return None
+
+    def task_actor(self):
+        actor = self.headers.get("X-Platform-Agent")
+        if not actor:
+            return None
+        rec = registry.get(actor)
+        if not rec:
+            raise PermissionError("unknown agent")
+        return rec
+
+    def task_side(self, rec):
+        """The side an agent sees on task cards. The console and both house leads see both."""
+        from . import vault
+        return vault.side_of(rec) if rec else None
 
     def fail(self, msg, code=400):
         try:
@@ -594,11 +787,11 @@ class Handler(BaseHTTPRequestHandler):
 
         # Fonts are answered before the door, because a browser does not attach credentials to
         # a font request and a console with no typeface looks broken rather than locked.
-        if path.startswith("/fonts/") or path.startswith("/vendor/"):
+        if path.startswith(("/fonts/", "/vendor/")) and ".." not in path.split("/"):
             return self.static_file(path.lstrip("/"))
 
         if not self.allowed():
-            return self.fail("not on the tailnet", 403)
+            return self.fail(self.refusal, 403)
 
         if path in STATIC:
             name, ctype = STATIC[path]
@@ -610,11 +803,53 @@ class Handler(BaseHTTPRequestHandler):
 
         m = BROWSER_WS.match(path)
         if m:
-            return self.browser_socket(m.group(1))
+            return self.browser_socket(m.group(1), view=(qs.get("view") or [""])[0])
+
+        m = DESKTOP_WS.match(path)
+        if m:
+            return self.desktop_socket(m.group(1), (qs.get("stream") or [""])[0],
+                                       view=(qs.get("view") or [""])[0])
 
         m = VIEW_PATH.match(path)
         if m:
             return self.agent_page(m.group(1), m.group(2) or "view")
+
+        m = GENUI_PATH.match(path)
+        if m:
+            return self.genui_frame(m.group(1), m.group(2))
+
+        if path == "/api/threads/signals":
+            return self.thread_signal_route(None)
+        m = THREAD_SIGNALS.match(path)
+        if m:
+            return self.thread_signal_route(m.group(1), activity=qs.get("activity") == ["1"])
+
+        m = THREADS_PATH.match(path)
+        if m and not m.group(2):
+            actor = self.headers.get("X-Platform-Agent")
+            if actor and actor != m.group(1):
+                return self.fail("an agent can only read its own threads", 403)
+            from . import threads
+            return self.send_json({"threads": threads.listing(m.group(1))})
+
+        m = THREAD_MESSAGES.match(path)
+        if m:
+            actor = self.headers.get("X-Platform-Agent")
+            if actor and actor != m.group(1):
+                return self.fail("an agent can only read its own threads", 403)
+            # One thread's own turns, so opening a thread never pages through the whole chat.
+            from . import threads
+            rec = registry.get(m.group(1))
+            if not rec:
+                return self.fail("no such agent", 404)
+            got = threads.messages(m.group(1), rec, m.group(2))
+            return self.send_json(got) if got is not None else self.fail("this chat is not indexed", 404)
+
+        m = GENUI_LIST.match(path)
+        if m:
+            own, shared = config.genui_dirs(m.group(1))
+            return self.send_json({"elements": config.genui_list(m.group(1)),
+                                   "own": str(own), "shared": str(shared)})
 
         m = FILE_PATH.match(path)
         if m:
@@ -636,6 +871,8 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self.fail(exc, 400)
         if path == "/api/state":
+            if qs.get("restart") == ["1"] and not self.from_console():
+                return self.send_json(restart_state())
             return self.send_json(full_state())
         if path == "/api/health":
             return self.send_json(health.snapshot())
@@ -686,7 +923,11 @@ class Handler(BaseHTTPRequestHandler):
             except LookupError as exc:
                 return self.fail(exc, 404)
         if path == "/api/jobs":
-            return self.send_json({"jobs": cron.all()})
+            # An agent sees only its own side's jobs; the other side's are left out silently.
+            from . import vault
+            me = self.caller()
+            return self.send_json({"jobs": [j for j in cron.all()
+                                            if vault.same_side(me, j.get("agent"))]})
         if path == "/api/outside":
             # The outside agents for Config, never a token.
             from . import outside
@@ -770,12 +1011,16 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/mail/drafts":
             # The email drafts the agents wrote, for the cards in Insights, the chat and the feed.
+            if self.headers.get("X-Platform-Agent") or not self.from_console():
+                return self.fail("the email draft list is shown in the console only", 403)
             from . import mail
             return self.send_json(mail.listing())
 
         if path in ("/api/whatsapp/status", "/api/whatsapp/chats", "/api/whatsapp/drafts"):
             # For Config: linked or the QR, the chats seen with where each goes, and the replies
             # the agents drafted with whether sending is on. No messages.
+            if self.headers.get("X-Platform-Agent") or not self.from_console():
+                return self.fail("WhatsApp account details are shown in the console only", 403)
             from . import whatsapp
             if path.endswith("status"):
                 return self.send_json(dict(whatsapp.status(), **whatsapp.settings()))
@@ -785,8 +1030,11 @@ class Handler(BaseHTTPRequestHandler):
             # The agents' whatsapp_chats tool: the chats on its side, with no messages.
             from . import whatsapp
             try:
-                return self.send_json(whatsapp.list_chats((qs.get("agent") or [""])[0],
+                actor = self.agent_actor((qs.get("agent") or [""])[0])
+                return self.send_json(whatsapp.list_chats(actor,
                                                           (qs.get("since_hours") or [24])[0]))
+            except PermissionError as exc:
+                return self.fail(exc, 403)
             except ValueError as exc:
                 return self.fail(exc, 400)
 
@@ -795,9 +1043,12 @@ class Handler(BaseHTTPRequestHandler):
             # owns, or the ones on its side that it names.
             from . import whatsapp
             try:
-                return self.send_json(whatsapp.read((qs.get("agent") or [""])[0],
+                actor = self.agent_actor((qs.get("agent") or [""])[0])
+                return self.send_json(whatsapp.read(actor,
                                                     (qs.get("since_hours") or [24])[0],
                                                     (qs.get("chats") or [None])[0]))
+            except PermissionError as exc:
+                return self.fail(exc, 403)
             except ValueError as exc:
                 return self.fail(exc, 400)
 
@@ -819,8 +1070,43 @@ class Handler(BaseHTTPRequestHandler):
             from . import openai_log
             return self.send_json(openai_log.summary())
 
+        if path == "/api/costs":
+            from . import costmeter, vault
+            try:
+                actor = self.headers.get("X-Platform-Agent", "")
+                rec = registry.get(actor) if actor else None
+                if (actor and not rec) or (not actor and not self.from_console()):
+                    raise PermissionError("a console or registered agent is required")
+                side = vault.side_of(rec) if rec else "personal"
+                return self.send_json(costmeter.snapshot(side))
+            except PermissionError as exc:
+                return self.fail(exc, 403)
+            except ValueError as exc:
+                return self.fail(exc, 400)
         if path == "/api/calm":
             return self.send_json(calm.for_agent())
+        if path == "/api/focus":
+            if self.headers.get("X-Platform-Agent") or not self.from_console():
+                return self.fail("focus settings are shown in the console only", 403)
+            from . import focus
+            return self.send_json(focus.rules())
+        if path == "/api/proactive":
+            return self.send_json(proactive.state())
+
+
+        if path == "/api/diagnosis":
+            from . import diagnosis
+            try:
+                return self.send_json(diagnosis.listing(self.diagnosis_reader()))
+            except PermissionError as exc:
+                return self.fail(exc, 403)
+
+        if path == "/api/backups":
+            # The nightly backups, for the console only: they hold his private notes.
+            if self.headers.get("X-Platform-Agent") or not self.from_console():
+                return self.fail("backups are console only", 403)
+            from . import backups
+            return self.send_json(backups.listing())
 
         if path == "/api/quiet":
             return self.send_json(quiet.for_agent())
@@ -829,7 +1115,22 @@ class Handler(BaseHTTPRequestHandler):
             # What the front desk has to tell: every waiting item, and the last day of the others.
             return self.send_json(inbox.listing())
 
+        m = re.match(r"^/api/qa/([0-9a-f]{6,16})$", path)
+        if m:
+            from . import qa
+            got = qa.get(m.group(1))
+            if not got:
+                return self.fail("no such Q&A", 404)
+            actor = self.headers.get("X-Platform-Agent")
+            if actor:
+                if actor != got["agent"]:
+                    return self.fail("that Q&A belongs to another agent", 403)
+                got = qa.agent_view(got)
+            return self.send_json(got)
+
         if path == "/api/posts":
+            if self.headers.get("X-Platform-Agent"):
+                return self.fail("the feed is shown on the console only", 403)
             # The feed, newest first.
             from . import posts
             try:
@@ -846,25 +1147,79 @@ class Handler(BaseHTTPRequestHandler):
                 before = None
             return self.send_json(posts.listing(count, days, before))
 
+        if path == "/api/tasks" or path.startswith("/api/tasks/"):
+            try:
+                task_actor = self.task_actor()
+            except PermissionError as exc:
+                return self.fail(exc, 403)
+
+        m = re.match(r"^/api/tasks/([0-9a-f]{10})/history$", path)
+        if m:
+            # One task's log, reminders and the talk about it, for the card.
+            # It quotes his chats, so only the console reads it.
+            if not self.from_console():
+                return self.fail("a task's history is shown in the console only", 403)
+            from . import tasktalk
+            got = tasktalk.history(m.group(1))
+            return self.send_json(got) if got else self.fail("there is no such task", 404)
+
         if path == "/api/tasks":
             # The task cards: open ones first, then the last three days of answered ones.
             side = (qs.get("side") or [""])[0]
             if side and side not in ("personal", "work"):
                 return self.fail("side is personal or work")
+            # An agent sees its own side's cards only; the console sees both.
+            mine = self.task_side(task_actor)
+            if mine:
+                if side and side != mine:
+                    return self.fail(f"that belongs to the {side} side", 403)
+                side = mine
             return self.send_json(tasks.listing(side or None))
 
         m = re.match(r"^/api/tasks/agent/([a-z0-9-]{1,60})$", path)
         if m:
-            # The task_list tool: the agent's own tasks and the owner's open ones.
-            return self.send_json(tasks.for_agent(m.group(1)))
+            # The task_list tool: the agent's own tasks and the owner's open ones. Its own side's
+            # list only: asking in a work agent's name does not show a personal agent his work.
+            from . import vault
+            target = registry.get(m.group(1))
+            if not target:
+                return self.fail("no such agent", 404)
+            theirs = vault.side_of(target)
+            mine = self.task_side(task_actor)
+            if mine and mine != theirs:
+                return self.fail(f"that belongs to the {theirs} side", 403)
+            return self.send_json(tasks.for_agent(target["id"]))
 
         if path == "/api/tasks/done":
-            # The Done list, ten at a time: closed agent tasks and his own ticked ones.
+            # The Done list, ten at a time: closed agent tasks and his own ticked ones. An agent
+            # gets its own side's only; the console sees both.
+            from . import vault
+            mine = vault.side_of(task_actor) if task_actor else None
+            keep = (lambda t: t.get("side") in (None, mine)) if task_actor else None
             return self.send_json(tasks.finished((qs.get("before") or [""])[0],
-                                                 (qs.get("limit") or [""])[0] or tasks.PAGE))
+                                                 (qs.get("limit") or [""])[0] or tasks.PAGE,
+                                                 keep=keep))
+
+        if path == "/api/tasks/reminders":
+            if not self.from_console():
+                return self.fail("reminder details are shown in the console only", 403)
+            from . import reminders
+            return self.send_json({"tasks": reminders.summaries()})
 
         if path == "/api/tasks/settings":
             return self.send_json(tasks.settings())
+
+        if path == "/api/tasks/replied":
+            if task_actor:
+                return self.fail("task reply dots are shown in the console only", 403)
+            from . import taskreplies
+            return self.send_json({"ids": taskreplies.unseen()})
+
+        if path == "/api/phone/alarms":
+            if not self.from_console():
+                return self.fail("alarms are shown in the console only", 403)
+            from . import phone
+            return self.send_json(phone.alarm_listing())
 
         if path == "/api/phone/commands":
             # What the phone app should do now, such as an alarm to set. The phone gets these on
@@ -873,6 +1228,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(phone.commands())
 
         if path == "/api/phone/notifications":
+            actor = self.headers.get("X-Platform-Agent")
+            if actor != config.HOME_AGENT and (actor or not self.from_console()):
+                return self.fail("only the home agent and the console read phone notifications", 403)
             from . import phone
             try:
                 count = int((qs.get("n") or [50])[0])
@@ -942,6 +1300,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(openlist.listing(rec))
 
         m = AGENT_PATH.match(path)
+        if m and m.group(2) == "handoff":
+            # Why the agent handed him the screen, for the line on the Desktop tab.
+            actor = self.headers.get("X-Platform-Agent")
+            if actor and actor != m.group(1):
+                return self.fail("an agent can only read its own browser handoff", 403)
+            if not registry.get(m.group(1)):
+                return self.fail("no such agent", 404)
+            from . import desktop
+            return self.send_json({"handoff": desktop.asked(m.group(1))})
+
+        m = AGENT_PATH.match(path)
         if m and m.group(2) == "held":
             if not registry.get(m.group(1)):
                 return self.fail("no such agent", 404)
@@ -956,24 +1325,89 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self.allowed():
-            return self.fail("not on the tailnet", 403)
+            return self.fail(self.refusal, 403)
         path = unquote(urlparse(self.path).path)
+        if path == "/api/backups":
+            self.body_json()
+            if self.headers.get("X-Platform-Agent") or not self.from_console():
+                return self.fail("backups are console only", 403)
+            from . import backups
+            made = backups.nightly()
+            return self.send_json(made) if made else self.fail("the backup failed; see the log", 500)
+        if path == "/api/reload":
+            self.body_json()
+            if self.headers.get("X-Platform-Agent") or not self.from_console():
+                return self.fail("reload is console only", 403)
+            from . import reloading
+            result = reloading.reload_code(self.server)
+            return self.send_json(result, 200 if result["ok"] else 409)
         if path == "/mcp":
             return self.outside_mcp()
+        if path == "/api/diagnosis/upload":
+            # A gzip batch of fixed event names and numbers from the phone or a page, console only.
+            # Read here, before body_json, because it is not plain JSON.
+            try:
+                self.diagnosis_reader(console_only=True)
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 65536:
+                    raise ValueError("diagnosis batch must be 1 to 65536 bytes")
+                if self.headers.get("Transfer-Encoding"):
+                    raise ValueError("chunked diagnosis batches are not accepted")
+                raw = self.rfile.read(size)
+                if len(raw) != size:
+                    raise ValueError("incomplete diagnosis batch")
+                from . import diagnosis
+                return self.send_json(diagnosis.ingest(raw, self.headers.get("Content-Encoding", "")))
+            except PermissionError as exc:
+                self.close_connection = True
+                return self.fail(exc, 403)
+            except (ValueError, TypeError) as exc:
+                self.close_connection = True
+                return self.fail(exc, 400)
+        if path == "/api/diagnosis/request":
+            # Ask the phone for a capture over its stream: one fixed event with a random ID.
+            self.body_json()
+            try:
+                self.diagnosis_reader(console_only=True)
+            except PermissionError as exc:
+                return self.fail(exc, 403)
+            import uuid
+            request = uuid.uuid4().hex
+            hub.publish("diagnosis", {"request": request}, topic="phone")
+            return self.send_json({"ok": True, "request": request})
         body = self.body_json()
 
         # A delegate reaches the owner only through its parent. Checked here,
         # once, for every route that rings, posts or lists something for him.
         from . import delegates
         m = AGENT_PATH.match(path)
-        said = delegates.refuse(path, body, m.group(1) if m and m.group(2) == "call" else None)
+        reach_agent = m.group(1) if m and m.group(2) in ("call", "handoff") else None
+        said = delegates.refuse(path, body, reach_agent, self.headers.get("X-Platform-Agent"))
         if said:
             return self.fail(said, 403)
         m = DELEGATE_PATH.match(path)
         if m or (AGENT_PATH.match(path) and path.endswith("/report")):
             return self.delegate_route(m, path, body)
 
+        if path == "/api/threads/signals":
+            return self.thread_signal_route(None, change=body)
+        m = THREAD_SIGNALS.match(path)
+        if m:
+            return self.thread_signal_route(m.group(1), change=body)
+
+        m = THREADS_PATH.match(path)
+        if m:
+            return self.thread_route(m.group(1), m.group(2), body)
+
         try:
+            if path == "/api/recall":
+                from . import recall
+                try:
+                    return self.send_json(recall.search(
+                        self.caller(), body.get("query"), body.get("limit", 5),
+                        sources=body.get("sources")))
+                except RuntimeError as exc:
+                    return self.fail(exc, 503)
             if path == "/api/codex/login":
                 # A Codex sign-in with a one-time code. The end of it
                 # comes back on the "codex" topic, so the screen does not poll.
@@ -992,17 +1426,22 @@ class Handler(BaseHTTPRequestHandler):
                 # A Ergo agent's answer to an outside agent, through its reply_outside tool.
                 from . import outside
                 try:
-                    return self.send_json(outside.deliver(body.get("to"), body.get("from"),
+                    sender = self.agent_actor(body.get("from"))
+                    return self.send_json(outside.deliver(body.get("to"), sender,
                                                           body.get("text"), body.get("file")))
                 except KeyError as exc:
                     return self.fail(str(exc).strip("'"), 404)
             if path == "/api/agents":
                 return self.create_agent(body)
             if path == "/api/agents/register":
+                if self.from_console():
+                    return self.fail("agents register over a direct local connection", 403)
                 return self.register_agent(body)
             if path == "/api/cords":
                 return self.create_cord(body)
             if path == "/api/jobs":
+                from . import vault
+                vault.wall(self.caller(), (body.get("agent") or "").strip())
                 return self.create_job(body)
             if path == "/api/fetch":
                 return self.fetch_for_screen(body)
@@ -1029,7 +1468,7 @@ class Handler(BaseHTTPRequestHandler):
                 from . import whatsapp
                 if body.get("what") == "mention":
                     # Someone wrote @ergo. The daemon finds it in the files itself.
-                    threading.Thread(target=whatsapp.mentions, daemon=True).start()
+                    whatsapp.wake_mentions()
                     return self.send_json({"ok": True})
                 if body.get("what") == "deaf":
                     # The bridge heard nothing for 20 minutes while linked, and is restarting.
@@ -1066,7 +1505,8 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/assist/route":
                     return self.send_json(assist.route(
                         body.get("text"), body.get("app"),
-                        screen=assist._screen(body.get("screen_text"), body.get("url"))))
+                        screen=assist._screen(body.get("screen_text"), body.get("url")),
+                        screenshot=body.get("screenshot")))
                 try:
                     return self.send_json(assist.send(body))
                 except PermissionError as exc:
@@ -1130,6 +1570,25 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self.fail(exc, 400)
 
+            m = re.match(r"^/api/agents/([^/]+)/proactive$", path)
+            if m:
+                if not self.from_console():
+                    return self.fail("proactive mode is changed from the console only", 403)
+                try:
+                    return self.send_json(proactive.save(m.group(1), body.get("on")))
+                except ValueError as exc:
+                    return self.fail(exc, 400)
+                except KeyError as exc:
+                    return self.fail(exc, 404)
+
+            if path == "/api/focus":
+                if self.headers.get("X-Platform-Agent") or not self.from_console():
+                    return self.fail("the focus nudge is changed from the console only", 403)
+                from . import focus
+                try:
+                    return self.send_json(focus.save(body))
+                except ValueError as exc:
+                    return self.fail(exc, 400)
             if path == "/api/calm":
                 if not self.from_console():
                     return self.fail("calm mode is changed from the console only", 403)
@@ -1144,8 +1603,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/posts" or path.startswith("/api/posts/"):
                 return self.posts_route(path, body)
 
+            if path == "/api/qa" or path.startswith("/api/qa/"):
+                return self.qa_route(path, body)
+
             m = JOB_PATH.match(path)
             if m and m.group(2) == "run":
+                self.job_wall(m.group(1))
                 # Answer 1 of the daemon grill: a missed job never runs itself late, and this is
                 # the other half of that. The offer to rerun has to land somewhere.
                 return self.send_json({"ok": True, "said": cron.run_now(m.group(1))})
@@ -1157,6 +1620,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": ok})
 
             m = AGENT_PATH.match(path)
+            if m and m.group(2) == "handoff":
+                # browser_handoff keeps its reason here before it rings him.
+                actor = self.headers.get("X-Platform-Agent")
+                if actor and actor != m.group(1):
+                    return self.fail("an agent can only request its own browser handoff", 403)
+                if not registry.get(m.group(1)):
+                    return self.fail("no such agent", 404)
+                from . import desktop
+                try:
+                    got = desktop.ask(m.group(1), body.get("reason"))
+                except ValueError as exc:
+                    return self.fail(exc, 400)
+                hub.publish("handoff", {"agent": m.group(1)}, topic="state")
+                return self.send_json({"ok": True, "handoff": got})
             if m and m.group(2) == "call":
                 # The agents' call_owner tool, over loopback with its own id. A fourth call in
                 # an hour is refused with 429 and a sentence saying what to do instead.
@@ -1184,6 +1661,14 @@ class Handler(BaseHTTPRequestHandler):
 
         return self.fail("not found", 404)
 
+    def _upload_length(self):
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get("Transfer-Encoding") or len(lengths) != 1:
+            self.close_connection = True
+            self.fail("a file upload needs one Content-Length", 411)
+            return None
+        return lengths[0]
+
     def do_PUT(self):
         """Receive a file. The body is the file and the name is in the address.
 
@@ -1192,23 +1677,26 @@ class Handler(BaseHTTPRequestHandler):
         line of fetch. Fewer moving parts for exactly the same result.
         """
         if not self.allowed():
-            return self.fail("not on the tailnet", 403)
+            return self.fail(self.refusal, 403)
         rec_m = re.match(r"^/api/voice/recording/([A-Za-z0-9_-]+)$", unquote(urlparse(self.path).path))
         if rec_m:
             # A call's recording, from the app when a session closes. The console only: an agent
             # has no business writing his call audio.
             if not self.from_console():
                 return self.fail("call recordings come from the console only", 403)
-            length = self.headers.get("Content-Length")
+            length = self._upload_length()
+            if length is None:
+                return
             # ?part=N: one ten-second piece, sent during the call.
             part = parse_qs(urlparse(self.path).query).get("part", [None])[0]
             try:
                 part = int(part) if part is not None else None
-                saved = voice.save_recording(rec_m.group(1), self.rfile, int(length) if length else 0,
-                                             part=part)
+                saved = voice.save_recording(rec_m.group(1), self.rfile, int(length), part=part)
             except ValueError as exc:
+                self.close_connection = True
                 return self.fail(exc, 400)
             except OSError as exc:
+                self.close_connection = True
                 return self.fail(exc, 500)
             return self.send_json({"ok": True, "file": saved.name}, 201)
         m = re.match(r"^/api/agents/([a-z0-9-]+)/inbox/(.+)$", unquote(urlparse(self.path).path))
@@ -1219,12 +1707,16 @@ class Handler(BaseHTTPRequestHandler):
         if not rec:
             return self.fail("no such agent", 404)
 
-        length = self.headers.get("Content-Length")
+        length = self._upload_length()
+        if length is None:
+            return
         try:
-            path, size = files.receive(rec, name, self.rfile, int(length) if length else None)
+            path, size = files.receive(rec, name, self.rfile, int(length))
         except ValueError as exc:
+            self.close_connection = True
             return self.fail(exc, 413)
         except OSError as exc:
+            self.close_connection = True
             return self.fail(exc, 500)
 
         # The agent is told where the file landed, held if it is asleep. It is not told to read it:
@@ -1245,13 +1737,35 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         if not self.allowed():
-            return self.fail("not on the tailnet", 403)
+            return self.fail(self.refusal, 403)
         path = unquote(urlparse(self.path).path)
 
         m = JOB_PATH.match(path)
         if m and not m.group(2):
+            body = self.body_json()
             try:
-                job = cron.update(m.group(1), **{k: v for k, v in self.body_json().items()
+                self.job_wall(m.group(1))
+            except PermissionError as exc:
+                return self.fail(exc, 403)
+            if "pause_future" in body or "undo_pause" in body:
+                try:
+                    # Pausing a job from its Costs row, and its Undo, are his tap only.
+                    if self.headers.get("X-Platform-Agent") or not self.from_console():
+                        raise PermissionError("this route requires the console")
+                    if set(body) == {"undo_pause"} and isinstance(body["undo_pause"], str) and body["undo_pause"]:
+                        job = cron.pause_future(m.group(1), undo=body["undo_pause"])
+                    elif set(body) == {"pause_future"} and body["pause_future"] is True:
+                        job = cron.pause_future(m.group(1))
+                    else:
+                        raise ValueError("Send only a pause or its Undo.")
+                except PermissionError as exc:
+                    return self.fail(exc, 403)
+                except ValueError as exc:
+                    return self.fail(exc, 409)
+                hub.publish("jobs")
+                return self.send_json(job) if job else self.fail("no such job", 404)
+            try:
+                job = cron.update(m.group(1), **{k: v for k, v in body.items()
                                                  if k in ("task", "at", "every", "enabled",
                                                           "timeout", "quiet", "days", "start",
                                                           "until", "retries", "kind", "model",
@@ -1267,7 +1781,7 @@ class Handler(BaseHTTPRequestHandler):
         agent_id = m.group(1)
         body = self.body_json()
         fields = {k: v for k, v in body.items()
-                  if k in ("name", "model", "schedule", "note", "permission_mode", "views",
+                  if k in ("name", "model", "effort", "schedule", "note", "permission_mode", "views",
                            "role", "cwd", "autocompact", "engine")}
         if "engine" in fields and broker.awake(agent_id):
             return self.fail("put the agent to sleep before you change its engine", 409)
@@ -1279,12 +1793,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(exc, 400)
         if not rec:
             return self.fail("no such agent", 404)
+        if any(k in fields for k in ("model", "effort", "autocompact")):
+            broker.settings_changed(agent_id)
         hub.publish("agents")
         return self.send_json(agent_view(rec))
 
     def do_DELETE(self):
         if not self.allowed():
-            return self.fail("not on the tailnet", 403)
+            return self.fail(self.refusal, 403)
         path = unquote(urlparse(self.path).path)
 
         m_out = re.match(r"^/api/outside/([a-z0-9-]+)$", path)
@@ -1299,11 +1815,23 @@ class Handler(BaseHTTPRequestHandler):
 
         m = JOB_PATH.match(path)
         if m and not m.group(2):
+            try:
+                self.job_wall(m.group(1))
+            except PermissionError as exc:
+                return self.fail(exc, 403)
             gone = cron.remove(m.group(1))
             hub.publish("jobs")
             return self.send_json({"ok": gone})
 
         m = AGENT_PATH.match(path)
+        if m and m.group(2) == "handoff":
+            # He gave the screen back: the Desktop tab drops the line.
+            if self.headers.get("X-Platform-Agent") or not self.from_console():
+                return self.fail("the console gives the Desktop back", 403)
+            from . import desktop
+            gone = desktop.given_back(m.group(1))
+            hub.publish("handoff", {"agent": m.group(1)}, topic="state")
+            return self.send_json({"ok": gone})
         if not (m and not m.group(2)):
             return self.fail("not found", 404)
         # Removing an agent hides it. Its conversation and its process are untouched, because
@@ -1359,12 +1887,13 @@ class Handler(BaseHTTPRequestHandler):
         from . import delegates
         try:
             if not m:
-                outcome = delegates.report(AGENT_PATH.match(path).group(1), body.get("text"))
+                actor = self.agent_actor(AGENT_PATH.match(path).group(1))
+                outcome = delegates.report(actor, body.get("text"))
                 return self.send_json({"ok": bool(outcome), "outcome": outcome or "failed"})
             parent, one, act = m.groups()
             if not one:
                 made = delegates.make(parent, body.get("name"), body.get("purpose"),
-                                      body.get("handoff"), body.get("model"))
+                                      body.get("handoff"), body.get("model"), body.get("engine"))
                 if (registry.get(made["id"]) or {}).get("engine") == "claude":
                     broker.start(made["id"])
                 hub.publish("agents")
@@ -1591,7 +2120,17 @@ class Handler(BaseHTTPRequestHandler):
             # Held by default. A quick note from the dashboard should not wake an agent, because
             # waking costs memory and the caller usually does not want to pay it just to leave a
             # message. wake=true is for when the message is the reason to wake it.
-            outcome = broker.send(agent_id, text, wake=bool(body.get("wake", False)))
+            delivered = text
+            if body.get("dictated") is True:
+                from . import spoken
+                delivered = spoken.message(text)
+            outcome = broker.send(agent_id, delivered, wake=bool(body.get("wake", False)))
+            if not self.headers.get("X-Platform-Agent") and self.from_console():
+                broker.his_message(agent_id)
+                from . import focus
+                focus.sent(agent_id)
+                from . import taskreplies
+                taskreplies.asked(agent_id, text)
             # His words about an offer, sent from Prompt: the card leaves Waiting, and Jev reads
             # the agent's reply when its turn ends. Only the console quotes a task this way.
             if outcome and self.from_console():
@@ -1635,14 +2174,11 @@ class Handler(BaseHTTPRequestHandler):
             # was busy waits for a start that may never come, since the agent is already up. This
             # sends it now, waking the agent if it sleeps. Still busy means held again, and said.
             one = (body.get("id") or "").strip()
-            msg = mailbox.take_one(agent_id, one) if one else None
-            if not msg:
+            outcome = broker.send_held(agent_id, one)
+            if outcome is None:
                 return self.fail("that message is no longer waiting", 404)
-            outcome = broker.send(agent_id, msg["text"], wake=True)
-            if not outcome:
-                mailbox.hold(agent_id, msg["text"])
             hub.publish("agents")
-            return self.send_json({"ok": outcome not in (None, "held"), "outcome": outcome or "failed",
+            return self.send_json({"ok": outcome == "sent", "outcome": outcome or "failed",
                                    "waiting": mailbox.waiting(agent_id)})
 
         if action == "unhold":
@@ -1682,17 +2218,49 @@ class Handler(BaseHTTPRequestHandler):
         """The phone app's posts: an alarm to queue, a command done, notifications to keep."""
         from . import phone
         try:
+            if what == "note":
+                from . import reminders
+                return self.send_json(reminders.send(body.get("by"), body.get("text"), body.get("task_id")))
+            m = re.fullmatch(r"note/([a-f0-9]{10})/(posted|dismissed)", what)
+            if m:
+                if not self.from_console():
+                    return self.fail("notification acknowledgements come from the phone only", 403)
+                from . import reminders
+                return self.send_json(reminders.acknowledge(m.group(1), m.group(2)))
+            if what == "alarms/quiet-task":
+                if not self.from_console():
+                    return self.fail("only the owner can turn a task's alarms off", 403)
+                return self.send_json(phone.silence_task_alarms(body.get("task_id")))
+            if what in ("alarm", "alarms/cancel") and body.get("task_id"):
+                from . import vault
+                task = tasks.get(str(body.get("task_id"))[:32])
+                if task:
+                    vault.wall(self.caller(body.get("by")), side=task.get("side") or "personal")
             if what == "alarm":
                 return self.send_json(phone.alarm(body.get("hour"), body.get("minute"),
                                                   body.get("label"), body.get("by"),
-                                                  body.get("task_id")))
+                                                  body.get("task_id"),
+                                                  bool(body.get("no_task"))))
             m = re.match(r"^alarm/([A-Za-z0-9-]{4,200})/cancel$", what)
             if m:
+                phone.wall(self.caller(body.get("by")), m.group(1))
                 return self.send_json(phone.cancel(m.group(1)))
+            m = re.match(r"^alarm/([A-Za-z0-9-]{4,200})/forget$", what)
+            if m:
+                if not self.from_console():
+                    return self.fail("only the owner can swipe an alarm off his list", 403)
+                return self.send_json(phone.forget(m.group(1)))
             if what == "alarms/cancel":
                 return self.send_json(phone.cancel_for_task(body.get("task_id")))
             if what == "float":
                 return self.send_json(phone.float_agent(body.get("agent")))
+            # The focus nudge: the phone asks, and says what he did with the card. No app name.
+            if what == "focus/ask":
+                from . import focus
+                return self.send_json(focus.ask(include_preview=self.from_console()))
+            if what == "focus/event":
+                from . import focus
+                return self.send_json(focus.event(body))
             m = re.match(r"^alarm/([A-Za-z0-9-]{4,200})/(stopped|prompt|done)$", what)
             if m:
                 # From the phone only, which comes through the tailnet. An agent on loopback must
@@ -1706,17 +2274,29 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(phone.prompt(m.group(1), body.get("text")))
             if what == "notifications":
                 return self.send_json(phone.keep(body))
+            if what == "fcm-token":
+                # The phone's Firebase address, so a ring can wake it. From the phone only: an
+                # agent on loopback must not point the owner's calls somewhere else.
+                if not self.from_console():
+                    return self.fail("the push token comes from the phone only", 403)
+                from . import fcm
+                return self.send_json(fcm.save_token(body.get("token")))
             if what == "callback":
                 # "Call me back in 10 minutes" from the call screen.
                 return self.send_json(inbox.callback(str(body.get("id") or "")))
             if what == "decline":
                 # Decline on the call screen. The ring stops; the call is a missed one.
                 return self.send_json(inbox.decline(str(body.get("id") or "")))
+            if what == "busy":
+                # The phone was on another call and did not ring. The calling agent hears "busy".
+                return self.send_json(inbox.decline(str(body.get("id") or ""), "busy"))
             m = re.match(r"^commands/([a-f0-9]{6,32})/done$", what)
             if m:
                 return self.send_json(phone.done(m.group(1), body))
         except ValueError as exc:
             return self.fail(exc, 400)
+        except PermissionError as exc:
+            return self.fail(exc, 403)
         return self.fail("no such phone route", 404)
 
     def voice_offer(self, body):
@@ -1733,6 +2313,13 @@ class Handler(BaseHTTPRequestHandler):
         the model asked for without knowing what any of it means. That matters more than it looks:
         a tool added here needs no change in the browser at all.
         """
+        if what in ("session", "offer", "tool", "log", "end"):
+            scheme = self.console_scheme()
+            # Native Android signalling has no Origin but connects through the console proxy.
+            if (self.has_agent_header() or not self.same_origin_request(scheme=scheme)
+                    or not (self.from_console() or self.console_page(scheme))):
+                return self.fail("call signalling requires the console", 403)
+
         if what in ("session", "offer"):
             # Two steps, because GPT-Live has no ephemeral secret to hand a browser. `session` is
             # the door and calls OpenAI not at all, so a console with no key says so before it
@@ -1931,28 +2518,78 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(exc, 400)
         return self.fail("no such route", 404)
 
+    def qa_route(self, path, body):
+        """Q&A. The agent opens, replies and updates its own over loopback; his answers, asks and
+        Done come from the console only, so no agent can answer for him."""
+        from . import qa
+        m = re.match(r"^/api/qa(?:/([0-9a-f]{6,16})/(answer|ask|done|reply|update|fill))?$", path)
+        if not m:
+            return self.fail("no such route", 404)
+        qid, verb = m.group(1), m.group(2)
+        his = verb in ("answer", "ask", "done")
+        if his and (self.headers.get("X-Platform-Agent") or not self.from_console()):
+            return self.fail("only the owner answers a Q&A", 403)
+        try:
+            if not his:
+                agent = self.agent_actor(body.get("agent"))
+            if not qid:
+                return self.send_json(qa.agent_view(qa.open_(agent, body.get("title"),
+                                                             body.get("questions"))), 201)
+            if verb == "answer":
+                return self.send_json(qa.answer(qid, body.get("question"), body.get("text")))
+            if verb == "ask":
+                return self.send_json(qa.ask(qid, body.get("question"), body.get("text")))
+            if verb == "done":
+                return self.send_json(qa.done(qid))
+            if verb == "fill":
+                got = qa.fill(agent, qid, body.get("question"), body.get("text"), by_call=False)
+            elif verb == "reply":
+                got = qa.reply(agent, qid, body.get("question"), body.get("text"))
+            else:
+                got = qa.update(agent, qid, body.get("results"), body.get("add"),
+                                body.get("closed") is True)
+            return self.send_json(qa.agent_view(got))
+        except PermissionError as exc:
+            return self.fail(exc, 403)
+        except RuntimeError as exc:
+            return self.fail(exc, 503)
+        except KeyError:
+            return self.fail("no such Q&A", 404)
+        except ValueError as exc:
+            return self.fail(exc, 400)
+
     def tasks_route(self, path, body):
         """Offers, plans and results come from the agents' tools on loopback. Answers come from
         the owner on the console only, the same rule as /api/vault: an agent cannot say yes to its
         own offer."""
         try:
+            self.task_actor()
+            m = re.fullmatch(r"/api/tasks/([0-9a-f]{10})/seen", path)
+            if m:
+                if self.headers.get("X-Platform-Agent") or not self.from_console():
+                    return self.fail("only the owner's console marks a task seen", 403)
+                from . import taskreplies
+                return self.send_json(taskreplies.seen(m.group(1)))
             if path == "/api/tasks":
                 if calm.on():
                     return self.fail("Calm mode is on, so offers are held. Offer this after he "
                                      "turns it off. Do not mention calm mode.", 409)
-                return self.send_json(tasks.offer(body.get("agent"), body.get("title"),
+                return self.send_json(tasks.offer(self.agent_actor(body.get("agent")), body.get("title"),
                                                   body.get("source"), body.get("deliverable"),
-                                                  body.get("plan")))
+                                                  body.get("plan"), body.get("prep"),
+                                                  body.get("prep_file")))
             if path == "/api/tasks/mine":
                 # His own task: from the console, or an agent adding one for him on loopback.
-                by = None if self.from_console() else body.get("agent")
+                by = None if self.from_console() else self.agent_actor(body.get("agent"))
                 if not self.from_console() and not by:
                     return self.fail("say which agent is adding it", 400)
                 return self.send_json(tasks.add_mine(body.get("title"), by, body.get("due"),
                                                      body.get("side"), body.get("brief"),
                                                      body.get("night_ok") is True,
                                                      body.get("owner") if self.from_console()
-                                                     else None))
+                                                     else None, body.get("after_owed"),
+                                                     waits_for=body.get("waits_for"),
+                                                     client_id=body.get("client_id") if self.from_console() else None))
             if path == "/api/tasks/owed":
                 # Something another person promised him, added by the agent that found it.
                 return self.send_json(tasks.add_owed(body.get("title"), body.get("who"),
@@ -1965,20 +2602,37 @@ class Handler(BaseHTTPRequestHandler):
             if not m:
                 return self.fail("no such task route", 404)
             task_id, action = m.group(1), m.group(2)
+            task = tasks.get(task_id)
+            if task:
+                # The wall: an agent acts only on its own side's tasks. the owner's own carry a side.
+                from . import vault
+                vault.wall(self.caller(body.get("agent")), side=task.get("side") or "personal")
+            if action in ("alarm", "alarm_move", "alarm_remove"):
+                if not self.from_console():
+                    return self.fail("task alarms are changed from the console only", 403)
+                from . import reminders
+                return self.send_json(reminders.task_alarm(task_id, action, body.get("due"), body.get("alarm_id")))
+            if action == "reminder":
+                if not self.from_console():
+                    return self.fail("only the owner can set a task's reminder mode", 403)
+                from . import reminders
+                return self.send_json(reminders.set_mode(task_id, body.get("mode")))
             if action == "planned":
-                return self.send_json(tasks.plan(task_id, body.get("agent"), body.get("steps")))
+                return self.send_json(tasks.plan(task_id, self.agent_actor(body.get("agent")), body.get("steps")))
             if action == "done":
-                return self.send_json(tasks.done(task_id, body.get("agent"), body.get("result"),
+                return self.send_json(tasks.done(task_id, self.agent_actor(body.get("agent")), body.get("result"),
                                                  body.get("file")))
             if action == "tick":
                 # His own task off the list: his tap, or an agent he told it was done.
                 return self.send_json(tasks.tick(task_id, body.get("agent") or None))
             if action == "nag" and body.get("agent"):
                 # The owner, or a nag run in its name, keeping the task's nags (nags.py).
-                return self.send_json(tasks.set_nag(task_id, body["agent"], body.get("brief"),
+                return self.send_json(tasks.set_nag(task_id, self.agent_actor(body["agent"]),
+                                                    body.get("brief"),
                                                     body.get("next_in_minutes"),
                                                     off=body.get("off"), note=body.get("note"),
-                                                    night_ok=body.get("night_ok")))
+                                                    night_ok=body.get("night_ok"),
+                                                    waits_for=body.get("waits_for")))
             if action in ("move", "drop") and body.get("agent"):
                 # An owner keeping its slice of his list true.
                 if action == "drop":
@@ -2025,7 +2679,8 @@ class Handler(BaseHTTPRequestHandler):
                            model=body.get("model"), reason=body.get("reason"),
                            show=body.get("show"),
                            watch=body.get("watch"), debounce=body.get("debounce_seconds"),
-                           check=body.get("check"))
+                           check=body.get("check"), task_id=body.get("task_id"),
+                           thread=body.get("thread"))
         except KeyError as exc:
             return self.fail(exc, 404)
         except ValueError as exc:
@@ -2079,6 +2734,11 @@ class Handler(BaseHTTPRequestHandler):
             cord = cords.transfer(src, dst, instruction)
         elif kind == "call":
             cord = cords.call(src, dst, instruction, budget=body.get("budget"))
+        elif kind == "question":
+            # From a scheduled job: the answer is waited for and returned here, not sent to a chat.
+            cord = cords.question(src, dst, instruction, job=body.get("job"))
+            hub.publish("cords")
+            return self.send_json(cord, 200)
         else:
             return self.fail(f"unknown cord kind: {kind}")
         hub.publish("cords")
@@ -2091,17 +2751,32 @@ class Handler(BaseHTTPRequestHandler):
         back or discards it, the same rule as WhatsApp."""
         from . import mail
         if rest == "drafts":
-            return self.send_json(mail.draft(body.get("agent"), body.get("to"), body.get("subject"),
+            agent = self.agent_actor(body.get("agent"))
+            return self.send_json(mail.draft(agent, body.get("to"), body.get("subject"),
                                              body.get("body"), cc=body.get("cc"),
                                              attach=body.get("attach"),
                                              send_at=body.get("send_at")))
-        if not self.from_console():
-            return self.fail("email is sent from the console only", 403)
-        m = re.match(r"^drafts/([A-Za-z0-9]+)/(send|schedule|cancel|discard)$", rest)
+        if rest == "mine":
+            # An agent's own drafts as they stand, with the owner's edits marked.
+            agent = self.agent_actor(body.get("agent"))
+            return self.send_json(mail.mine(str(agent or "")))
+        m = re.match(r"^drafts/([A-Za-z0-9]+)/(send|schedule|cancel|discard|edit)$", rest)
         if not m:
             return self.fail("no such route", 404)
         draft_id, action = m.groups()
+        if self.headers.get("X-Platform-Agent") or not self.from_console():
+            # An agent may edit or discard only its own draft. Sending stays his tap alone.
+            agent = self.agent_actor(body.get("agent"))
+            if action not in ("edit", "discard") or not agent:
+                return self.fail("email is sent from the console only", 403)
+            if action == "discard":
+                return self.send_json(mail.discard(draft_id, agent_id=agent))
+            edits = {k: body[k] for k in ("to", "cc", "subject", "body", "attach", "send_at",
+                                          "rev") if k in body}
+            return self.send_json(mail.update(draft_id, edits, by=agent, agent_id=agent))
         edits = {k: body[k] for k in ("to", "cc", "subject", "body") if k in body}
+        if action == "edit":
+            return self.send_json(mail.update(draft_id, edits, by="owner"))
         if action == "send":
             return self.send_json(mail.schedule(draft_id, None, edits))
         if action == "schedule":
@@ -2117,18 +2792,22 @@ class Handler(BaseHTTPRequestHandler):
         from . import whatsapp
         if rest == "drafts":
             # The agents' whatsapp_draft tool. Stored for the owner; nothing is sent.
-            item = whatsapp.draft(body.get("agent"), body.get("chat"), body.get("text"),
+            item = whatsapp.draft(self.agent_actor(body.get("agent")), body.get("chat"), body.get("text"),
                                   body.get("file"))
             hub.publish("whatsapp", {"what": "drafts"}, topic="whatsapp")
             return self.send_json(item)
         if rest == "find":
-            return self.send_json(whatsapp.find(body.get("name")))
+            actor = self.headers.get("X-Platform-Agent")
+            if not actor and not self.from_console():
+                return self.fail("a console or registered agent is required", 403)
+            return self.send_json(whatsapp.find(body.get("name"), agent_id=actor))
         if rest == "follow":
             # The agents' whatsapp_follow tool: a chat for the agent itself, never for another.
-            got = whatsapp.follow(body.get("agent"), body.get("chat"), body.get("follow", True) is not False)
+            got = whatsapp.follow(self.agent_actor(body.get("agent")), body.get("chat"),
+                                  body.get("follow", True) is not False)
             hub.publish("whatsapp", {"what": "drafts"}, topic="whatsapp")
             return self.send_json(got)
-        if not self.from_console():
+        if self.headers.get("X-Platform-Agent") or not self.from_console():
             return self.fail("WhatsApp is changed and sent from the console only", 403)
         if rest == "chats":
             got = whatsapp.route(body)
@@ -2141,7 +2820,8 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^drafts/([A-Za-z0-9]+)/(send|discard)$", rest)
         if m:
             draft_id, action = m.groups()
-            got = (whatsapp.send_draft(draft_id, body.get("text")) if action == "send"
+            got = (whatsapp.send_draft(draft_id, body.get("text"),
+                                       confirm=body.get("confirm") is True) if action == "send"
                    else whatsapp.discard_draft(draft_id))
             hub.publish("whatsapp", {"what": "drafts"}, topic="whatsapp")
             return self.send_json(got)
@@ -2155,20 +2835,29 @@ class Handler(BaseHTTPRequestHandler):
         Compressed as one gzip stream when the client takes gzip, flushed after every frame. One
         stream, so each frame is compressed against everything sent before it: a digest that
         differs from the last in one line costs about that line."""
+        scheme = self.console_scheme()
+        agent_request = self.has_agent_header()
+        if (not agent_request or "Origin" in self.headers) and not self.same_origin_request(scheme=scheme):
+            return self.fail("a request from another site is refused", 403)
+        try:
+            rec = self.task_actor()
+        except PermissionError as exc:
+            return self.fail(exc, 403)
+        actor = rec["id"] if rec else None
         topics = {t for t in ",".join((qs or {}).get("topics", [])).split(",") if t}
-        q = hub.add(topics or None)
+        # The native Android client sends no browser headers through the console proxy.
+        native_phone = (topics == {"phone"} and self.from_console()
+                        and not any(name in {"origin", "referer"} or name.startswith("sec-fetch-")
+                                    for name in map(str.lower, self.headers)))
+        if agent_request:
+            # Thread notices share the tasks topic and are filtered to the agent below.
+            if not actor or topics - {"tasks"}:
+                return self.fail("agents may subscribe to their tasks and threads only", 403)
+            topics = {"tasks"}
+        elif not (native_phone or self.console_page(scheme)):
+            return self.fail("the event stream requires a console page or registered agent", 403)
+
         packer = zlib.compressobj(6, zlib.DEFLATED, 31) if self.gzip_ok() else None
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "keep-alive")
-        if packer:
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Vary", "Accept-Encoding")
-        # Nothing in this path buffers today, but a proxy added later would break the stream
-        # silently, and this header is how you tell one not to.
-        self.send_header("X-Accel-Buffering", "no")
-        self.end_headers()
 
         def send(text):
             raw = text.encode()
@@ -2177,10 +2866,23 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(raw)
             self.wfile.flush()
 
+        q = hub.add(topics or None)
+        self.close_connection = True
         try:
+            # A stalled client must release its thread even if the peer never closes the socket.
+            self.connection.settimeout(config.EVENTS_KEEPALIVE)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            if packer:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
             send(": open\n\n")
+            phone_version = 0
             if {"state", "phone"} & q.topics:
-                version, state, digest = feed.current()
+                version, state, phone_version, digest = feed.current()
                 if "state" in q.topics and state is not None:
                     whole = dict(state, v=version, server_time=time.time())
                     if "health" in q.topics:
@@ -2188,18 +2890,34 @@ class Handler(BaseHTTPRequestHandler):
                     send(f"event: full\ndata: {json.dumps(whole)}\n\n")
                 if "phone" in q.topics and digest is not None:
                     send(f"event: phone\ndata: {json.dumps(digest)}\n\n")
-            while True:
+            while not q.dropped:
                 try:
                     event, payload = q.get(timeout=config.EVENTS_KEEPALIVE)
+                    if actor and event == "threads" and payload.get("agent") != actor:
+                        continue
+                    if actor and event == "tasks":
+                        try:
+                            side = self.task_side(self.task_actor())
+                        except PermissionError:
+                            break
+                        if side:
+                            card = payload.get("task") or {}
+                            if "side" not in card and card.get("id"):
+                                card = tasks.get(card["id"]) or {}
+                            if card.get("side") != side:
+                                continue
+                    if event == "phone":
+                        sequence, payload = payload
+                        if sequence <= phone_version:
+                            continue
                     frame = f"event: {event}\ndata: {json.dumps(payload)}\n\n"
                 except queue.Empty:
-                    # Dropped for falling behind: close, so the client reconnects and gets the
-                    # whole state again, rather than wait on a queue nobody fills.
-                    if q.dropped:
-                        break
                     frame = ": keepalive\n\n"
+                # An overfull queue needs a new snapshot. Leave without sending its old frames.
+                if q.dropped:
+                    break
                 send(frame)
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        except OSError:
             pass
         finally:
             hub.drop(q)
@@ -2209,9 +2927,10 @@ class Handler(BaseHTTPRequestHandler):
         loopback, and a browser on the tailnet has the live view for that, not this."""
         from . import browsers
         # Tailscale's HTTPS proxy also connects from loopback, and it says so in these headers.
-        proxied = self.headers.get("X-Forwarded-For") or self.headers.get("Tailscale-User-Login")
-        if proxied or not self.peer.startswith(("127.", "::1", "::ffff:127.")):
+        if self.from_console():
             return self.fail("browser actions come from an agent on the laptop only", 403)
+        if self.caller() != agent_id:
+            return self.fail("an agent may only drive its own browser", 403)
         if not registry.get(agent_id):
             return self.fail("no such agent", 404)
         try:
@@ -2220,18 +2939,66 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(vault.login(agent_id, body.get("login")) if action == "login"
                                       else {"logins": vault.entries_for(agent_id)})
             return self.send_json(browsers.run(agent_id, action, body))
+        except PermissionError as exc:
+            return self.fail(exc, 403)
         except ValueError as exc:
             return self.fail(exc, 400)
         except RuntimeError as exc:
             return self.fail(exc, 409)
 
-    def browser_socket(self, agent_id):
+    @staticmethod
+    def desktop_side(agent_id, view):
+        """A Desktop target must be visible in the view and belong to its house."""
+        from . import vault
+
+        if view == "demo":
+            return None
+        rec = registry.get(agent_id)
+        if not rec:
+            return None
+        # No view named, or "all", is the everyday view showing both houses: the agent's own side.
+        # Reading it as personal refused every work agent's live view (23 Nov 2026: Researcher's
+        # browser said Disconnected and Reconnect did nothing).
+        side = view if view in ("work", "personal") else vault.side_of(rec) if view in ("", "all") else None
+        if vault.side_of(rec) == side and voice.in_view(rec, side):
+            return side
+        return None
+
+    def desktop_socket(self, agent_id, stream="", view=""):
+        """Stream the console view's virtual screen."""
+        from . import desktop, desktop_video
+        if not is_upgrade(self.headers):
+            return self.fail("expected a websocket", 400)
+        if self.has_agent_header() or not self.from_console():
+            return self.fail("the desktop is shown on the console only", 403)
+        side = self.desktop_side(agent_id, view)
+        if side is None:
+            return self.fail("no such agent", 404)
+        if stream not in ("", "h264", "input"):
+            return self.fail("unknown desktop stream", 400)
+        if stream and not desktop_video.available():
+            return self.fail("desktop video is unavailable", 503)
+        sock = WebSocket.handshake(self)
+        try:
+            if stream == "h264":
+                desktop_video.bridge(sock, side)
+            else:
+                desktop.bridge(sock, side, input_only=stream == "input")
+        except Exception as exc:
+            print(f"desktop: {exc}", flush=True)
+            sock.close()
+        return None
+
+    def browser_socket(self, agent_id, view=""):
         """The live view of one agent's browser, and takeover. Frames go out as JSON with the JPEG
         in base64; taps, typing and keys come back, and count only while he has control."""
         from . import browsers
         if not is_upgrade(self.headers):
             return self.fail("expected a websocket", 400)
-        if not registry.get(agent_id):
+        if self.has_agent_header() or not self.from_console():
+            return self.fail("the browser live view is shown on the console only", 403)
+        side = self.desktop_side(agent_id, view)
+        if side is None:
             return self.fail("no such agent", 404)
         sock = WebSocket.handshake(self)
         lock = threading.Lock()
@@ -2252,17 +3019,17 @@ class Handler(BaseHTTPRequestHandler):
         def pump():
             while True:
                 with ready:
-                    while newest["frame"] is None and not newest["done"]:
+                    while newest["frame"] is None and not newest["done"] and not sock.closed:
                         ready.wait(10)
                     if newest["done"] or sock.closed:
                         return
                     data, meta = newest["frame"]
                     newest["frame"] = None
                 with lock:
-                    sock.send_json({"t": "frame", "data": data, "w": meta.get("deviceWidth"),
-                                    "h": meta.get("deviceHeight")})
-
-        threading.Thread(target=pump, name=f"frames-{agent_id}", daemon=True).start()
+                    if not sock.send_json({"t": "frame", "data": data, "w": meta.get("deviceWidth"),
+                                           "h": meta.get("deviceHeight")}):
+                        sock.close()
+                        return
 
         def told(msg):
             if not sock.closed:
@@ -2274,19 +3041,21 @@ class Handler(BaseHTTPRequestHandler):
         console = bool(self.headers.get("X-Forwarded-For") or self.headers.get("Tailscale-User-Login")) \
             or not self.peer.startswith(("127.", "::1", "::ffff:127."))
 
+        b = None
         try:
-            b = browsers.watch(agent_id, sink)
+            try:
+                b = browsers.watch(agent_id, sink, expected_side=side)
+            except Exception as exc:
+                sock.send_json({"t": "error", "message": str(exc)})
+                return None
             b.event_sinks.add(told)
             with lock:
-                sock.send_json({"t": "state", "control": b.control})
-        except Exception as exc:
-            sock.send_json({"t": "error", "message": str(exc)})
-            sock.close()
-            return None
-        try:
+                if not sock.send_json({"t": "state", "control": b.control}):
+                    return None
+            threading.Thread(target=pump, name=f"frames-{agent_id}", daemon=True).start()
             while True:
                 got = sock.recv()
-                if got is None:
+                if got is None or not b.alive or self.desktop_side(agent_id, view) != side:
                     break
                 try:
                     msg = json.loads(got[1].decode() if isinstance(got[1], bytes) else got[1])
@@ -2295,11 +3064,10 @@ class Handler(BaseHTTPRequestHandler):
                 if msg.get("t") in ("fit", "unfit"):
                     try:
                         if msg.get("t") == "fit":
-                            browsers.fit(agent_id, msg.get("w"), msg.get("h"), msg.get("mobile", True))
+                            browsers.fit(agent_id, msg.get("w"), msg.get("h"), msg.get("mobile", True),
+                                         browser=b)
                         else:
-                            b2 = browsers._browsers.get(agent_id)
-                            if b2:
-                                browsers.unfit(b2)
+                            browsers.unfit(b)
                     except Exception as exc:
                         with lock:
                             sock.send_json({"t": "error", "message": str(exc)})
@@ -2308,17 +3076,17 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         if not console:
                             raise RuntimeError("logins are saved from the console only")
-                        told({"t": "saved", **browsers.answer_offer(agent_id, bool(msg.get("yes")))})
+                        told({"t": "saved", **browsers.answer_offer(agent_id, bool(msg.get("yes")), browser=b)})
                     except Exception as exc:
                         told({"t": "error", "message": f"The login was not saved: {exc}"})
                     continue
                 if msg.get("t") == "control":
-                    state = browsers.control(agent_id, msg.get("on"))
+                    state = browsers.control(agent_id, msg.get("on"), browser=b)
                     with lock:
                         sock.send_json({"t": "state", **state})
                 else:
                     try:
-                        browsers.human(agent_id, msg)
+                        browsers.human(agent_id, msg, browser=b)
                     except Exception as exc:
                         with lock:
                             sock.send_json({"t": "error", "message": str(exc)})
@@ -2326,10 +3094,10 @@ class Handler(BaseHTTPRequestHandler):
             with ready:
                 newest["done"] = True
                 ready.notify()
-            b2 = browsers._browsers.get(agent_id)
-            if b2:
-                b2.event_sinks.discard(told)
-            browsers.unwatch(agent_id, sink)
+            if b:
+                b.event_sinks.discard(told)
+                browsers.unwatch(b, sink)
+            sock.close()
         return None
 
     def terminal_socket(self, agent_id, qs):
@@ -2348,6 +3116,8 @@ class Handler(BaseHTTPRequestHandler):
         """
         if not is_upgrade(self.headers):
             return self.fail("expected a websocket", 400)
+        if self.has_agent_header():
+            return self.fail("the terminal and live chat are shown on the console only", 403)
         rec = registry.get(agent_id)
         if not rec:
             return self.fail("no such agent", 404)
@@ -2377,8 +3147,15 @@ class Handler(BaseHTTPRequestHandler):
         # Anything Claude is still waiting on, sent again. The ask frame went out once, when it
         # arrived, and a phone that locked its screen since then has nothing on it to answer. The
         # engine is still waiting, so the card has to come back.
-        for frame in broker.pending_asks(agent_id):
+        pending = broker.pending_asks(agent_id)
+        for frame in pending:
             sock.send_json(frame)
+        if pending:
+            # A live answer can reach the socket between this snapshot and its replay.
+            current = {frame["id"] for frame in broker.pending_asks(agent_id)}
+            for frame in pending:
+                if frame["id"] not in current:
+                    sock.send_json({"t": "ask_done", "id": frame["id"]})
 
         term = broker.get(agent_id)
         if not (term and term.alive()):
@@ -2462,31 +3239,66 @@ class Handler(BaseHTTPRequestHandler):
     def download(self, agent_id, name, box="outbox", small=False):
         """Send a file the agent offered, or one the owner sent it (box "inbox").
 
-        The name is resolved against that box's listing, so a name that is not already a file in
-        there matches nothing. Traversal is not refused by a check; it simply never resolves.
+        Open the file inside its box. Keep it open while reading a range or making a thumbnail.
         """
         rec = registry.get(agent_id)
         if not rec:
             return self.fail("no such agent", 404)
-        path = files.resolve(rec, name, box)
-        if path is None:
-            return self.fail("no such file", 404)
-        if small:
-            # The chat's thumbnail: small, and the same file every time, so the phone keeps it.
-            thumb = files.thumbnail(path)
-            if thumb:
-                return self.send_text(thumb, ctype="image/jpeg",
-                                      extra={"Cache-Control": "private, max-age=604800"})
-        ctype = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
-        try:
-            body = path.read_bytes()
-        except OSError as exc:
-            return self.fail(exc, 500)
+        ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
         # attachment, so a PDF or an HTML file downloads instead of rendering on the console's own
         # origin, where an agent-written page would sit next to the trusted one.
-        return self.send_text(body, ctype=ctype, extra={
-            "Content-Disposition": f'attachment; filename="{path.name}"',
-            "Cache-Control": "no-store"})
+        fallback = re.sub(r'[^ -~]|["\\]', "_", name)
+        disposition = f"""attachment; filename="{fallback}"; filename*=UTF-8''{quote(name, safe="")}"""
+        extra = {"Content-Disposition": disposition,
+                 "Cache-Control": "no-store", "Accept-Ranges": "bytes"}
+        # A byte range, so a video can jump: without it a skip started the video over.
+        want = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", (self.headers.get("Range") or "").strip())
+        try:
+            with files.open_download(rec, name, box) as fh:
+                if small:
+                    thumb = files.thumbnail(files.box(rec, box) / name, fh)
+                    if thumb:
+                        return self.send_text(thumb, ctype="image/jpeg",
+                                              extra={"Cache-Control": "private, max-age=604800"})
+                    fh.seek(0)
+                size = os.fstat(fh.fileno()).st_size
+                if want and (want.group(1) or want.group(2)) and size:
+                    if want.group(1):
+                        start = int(want.group(1))
+                        end = min(int(want.group(2)) if want.group(2) else size - 1, size - 1)
+                    else:
+                        start, end = max(0, size - int(want.group(2))), size - 1
+                    if start > end or start >= size:
+                        return self.send_text(b"", code=416, ctype=ctype,
+                                              extra={"Content-Range": f"bytes */{size}"})
+                    fh.seek(start)
+                    extra["Content-Range"] = f"bytes {start}-{end}/{size}"
+                    return self._send_file_bytes(fh, end - start + 1, 206, ctype, extra)
+                return self._send_file_bytes(fh, size, 200, ctype, extra)
+        except (FileNotFoundError, NotADirectoryError):
+            return self.fail("no such file", 404)
+        except OSError as exc:
+            return self.fail(exc, 500)
+
+    def _send_file_bytes(self, source, length, code, ctype, extra):
+        """Send the selected bytes from an already open file in bounded chunks."""
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(length))
+            for key, value in extra.items():
+                self.send_header(key, value)
+            self.end_headers()
+            while length:
+                chunk = source.read(min(length, files.CHUNK))
+                if not chunk:
+                    self.close_connection = True
+                    return
+                self.wfile.write(chunk)
+                length -= len(chunk)
+        except OSError:
+            # Headers may already be on the wire. Close instead of sending a second response.
+            self.close_connection = True
 
     def cache_rule(self, rel):
         """How long the browser may keep this file, decided by its name.
@@ -2529,6 +3341,8 @@ class Handler(BaseHTTPRequestHandler):
             or "application/octet-stream"
         body = target.read_bytes()
         extra = {"Cache-Control": cache}
+        if ctype.split(";", 1)[0] == "text/html":
+            extra["X-Frame-Options"] = "SAMEORIGIN"
         if suffix in COMPRESSIBLE:
             # Vary, so a cache in the middle never hands a gzipped body to a client that did not
             # ask for one. mtime=0 keeps the same file compressing to the same bytes every time.
@@ -2590,6 +3404,70 @@ class Handler(BaseHTTPRequestHandler):
                 # wrong place.
                 return self.fail(f"no page {slug!r} for {agent_id}", 404)
 
+        return self.framed(module)
+
+    def thread_signal_route(self, agent_id, change=None, activity=False):
+        if self.headers.get("X-Platform-Agent") or not self.from_console():
+            return self.fail("Thread reply dots are a console setting", 403)
+        rec = registry.get(agent_id) if agent_id else None
+        if agent_id and not rec:
+            return self.fail("No such agent", 404)
+        from . import threads
+        try:
+            state = threads.signals(agent_id, change)
+            if rec and activity and state["enabled_at"]:
+                state["replies"] = threads.reply_times(agent_id, rec)
+            if change:
+                hub.publish("thread-signals", {"agent": agent_id}, topic="state")
+            return self.send_json(state)
+        except (ValueError, TypeError) as exc:
+            return self.fail(exc, 400)
+
+    def thread_route(self, agent_id, tid, body):
+        """Open a thread, or change one: its status, steps, question for him, or close it.
+
+        The agent's tools and the app both come here. Every change goes out on the tasks stream
+        as a "threads" event, so an open chat redraws its stack without asking."""
+        from . import threads
+        actor = self.headers.get("X-Platform-Agent")
+        if actor and actor != agent_id:
+            return self.fail("an agent can only change its own threads", 403)
+        if not registry.get(agent_id):
+            return self.fail(f"no such agent: {agent_id}", 404)
+        try:
+            if not tid:
+                rec = threads.open_thread(agent_id, body.get("title"), body.get("steps"),
+                                          by="owner" if self.from_console() and not
+                                          self.headers.get("X-Platform-Agent") else "agent",
+                                          status=body.get("status"))
+            elif body.get("close"):
+                rec = threads.close(agent_id, tid, body.get("result"))
+            elif body.get("reopen"):
+                rec = threads.reopen(agent_id, tid)
+            else:
+                rec = threads.update(agent_id, tid, status=body.get("status"),
+                                     steps=body.get("steps"), step=body.get("step"),
+                                     waiting=body["waiting"] if "waiting" in body else "keep",
+                                     title=body.get("title"))
+        except KeyError as exc:
+            return self.fail(str(exc).strip("'"), 404)
+        except (ValueError, TypeError) as exc:
+            return self.fail(exc, 400)
+        hub.publish("threads", {"agent": agent_id, "thread": rec}, topic="tasks")
+        return self.send_json({"thread": rec["id"], **rec})
+
+    def genui_frame(self, agent_id, name):
+        """One element an agent drew in the chat, in the same wrapper and policy as its pages.
+
+        Its own folder first, then the shared one (config.genui_file). The data is not here: the
+        chat hands it over at boot, so the same frame draws every use of the element."""
+        module = config.genui_file(agent_id, name)
+        if module is None:
+            return self.fail(f"no element {name!r} for {agent_id}", 404)
+        return self.framed(module)
+
+    def framed(self, module):
+        """An agent's module inlined into the platform's wrapper, with the no-network policy."""
         wrapper = config.view_wrapper().read_text().replace("/*FONTS*/", embedded_fonts())
         if module and module.exists():
             code = module.read_text()
@@ -2607,7 +3485,7 @@ class Handler(BaseHTTPRequestHandler):
         # reach any address in the world, which is the one thing a stranger's code must not do.
         csp = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
                "img-src data:; font-src data:; connect-src 'none'; form-action 'none'; "
-               "base-uri 'none'; frame-ancestors 'self'")
+               "base-uri 'none'; frame-ancestors 'self'; sandbox allow-scripts")
         return self.send_text(page, ctype="text/html; charset=utf-8",
                               extra={"Content-Security-Policy": csp, "Cache-Control": "no-store"})
 
@@ -2652,6 +3530,10 @@ def embedded_fonts():
 def serve():
     config.ensure_dirs()
     mimetypes.add_type("font/woff2", ".woff2")
+    from . import reloading
+    Handler.parse_request = reloading.parse_request
+    httpd = ThreadingHTTPServer((config.BIND, config.PORT), Handler)
+    httpd.daemon_threads = True
 
     broker.on_change(lambda event, payload: hub.publish("agents", payload))
     cords.on_change(lambda event, payload: hub.publish("cords", {"event": event}))
@@ -2662,31 +3544,42 @@ def serve():
     # The inbox event carries its own summary, so the orb needs no second request.
     inbox.on_change(lambda event, payload: hub.publish("inbox", payload))
     # A task card that changed goes out whole, so an open console redraws it without asking.
-    tasks.on_change(lambda event, payload: hub.publish("tasks", payload, topic="tasks"))
+    def task_changed(event, payload):
+        hub.publish("tasks", payload, topic="tasks")
+        hub.publish("widget_tasks", {}, topic="phone")
+
+    tasks.on_change(task_changed)
     from . import posts
     posts.on_change(lambda event, payload: hub.publish("posts", payload, topic="posts"))
+    # A Q&A is one live card: each change sends its post again, so the feed and the chat redraw.
+    from . import qa
+    qa.on_change(lambda got: posts.resend(got["post"]) if got.get("post") else None)
     from . import mail
     mail.on_change(lambda: hub.publish("mail", {"what": "drafts"}, topic="mail"))
-    mail.rearm()
     # An agent that fell asleep is free: a card waiting on that moment tells the owner.
     broker.on_change(lambda event, payload: tasks.free(payload.get("agent"), sure=True)
                      if event == "agent.asleep" and payload.get("agent") else None)
-    threading.Thread(target=_health_loop, name="health", daemon=True).start()
-    threading.Thread(target=feed.run, name="feed", daemon=True).start()
     # An alarm queued or done changes the phone's digest, and nothing else publishes it.
     from . import phone
     phone.on_change(feed.poke)
+    phone.on_change(lambda: hub.publish("reminders", {}, topic="tasks"))
     # Only Ergo's own service asks for the phone topic, so a listener on it is the phone.
     phone.on_listening(lambda: hub.wants("phone"))
     calm.on_change(feed.poke)
-    phone.start()
-    from . import nags, owners
-    owners.start()
-    nags.start()
     # Quiet time starts or ends: the state changes, and its end needs a timer.
     quiet.on_change(feed.poke)
-    quiet.arm()
-
-    httpd = ThreadingHTTPServer((config.BIND, config.PORT), Handler)
-    httpd.daemon_threads = True
     return httpd
+
+
+def start_background():
+    """Start work that can wake agents after the daemon recovers its saved state."""
+    from . import backups, mail, nags, owners, whatsapp
+
+    threading.Thread(target=_health_loop, name="health", daemon=True).start()
+    threading.Thread(target=feed.run, name="feed", daemon=True).start()
+    threading.Thread(target=whatsapp.watch_mentions, name="whatsapp-mentions", daemon=True).start()
+    mail.rearm()
+    backups.start()
+    owners.start()
+    nags.start()
+    quiet.arm()

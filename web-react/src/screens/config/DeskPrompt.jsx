@@ -36,12 +36,13 @@ export default function DeskPrompt({ doc = DESK }) {
   const changed = draft !== held.text
 
   async function run(fn, done) {
+    const submitted = draft
     setBusy(true)
     setSaid('')
     try {
       const d = await fn()
       setHeld(d)
-      setDraft(d.text)
+      setDraft(function (value) { return value === submitted ? d.text : value })
       setSaid(done)
     } catch (e) {
       setSaid(e.message || 'That did not save.')

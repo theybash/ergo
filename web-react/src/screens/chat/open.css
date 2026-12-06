@@ -1,0 +1,40 @@
+/* The Open tab as a Reminders list (OpenTab.jsx). Phone: the list, and a sheet for one item.
+   Wide: the item sits in a pane beside the list, as in Reminders for Mac. */
+.ol { position: relative; padding: 0 0 96px; }
+.ol-title { display: flex; align-items: baseline; justify-content: space-between; margin: 14px 2px 6px; font: 400 40px/1.05 var(--font-display); color: var(--accent); letter-spacing: -.3px; }
+.ol-title span { font-size: 30px; color: var(--text-faint); }
+.ol-empty { margin: 12px 2px; font-size: 14px; color: var(--text-dim); }
+.ol-sec { margin-top: 10px; }
+.ol-head { display: flex; width: 100%; align-items: center; justify-content: space-between; padding: 10px 2px 7px; background: none; border: 0; border-bottom: 1px solid var(--border); color: var(--text); font: 500 17px var(--font-ui); text-align: left; cursor: pointer; }
+.ol-head em { font-style: normal; font-size: 13px; font-weight: 400; color: var(--text-faint); display: flex; gap: 6px; align-items: center; }
+.ol-head i { font-style: normal; transition: transform .15s; }
+.ol-head i.shut { transform: rotate(-90deg); }
+.ol-row { display: flex; gap: 12px; padding-top: 11px; border-radius: 12px; }
+.ol-row.on { background: var(--surface-hi); }
+.ol-tick { flex: none; width: 22px; height: 22px; margin: 1px 0 0 2px; border-radius: 50%; border: 1.6px solid #4a4542; background: none; cursor: pointer; padding: 0; }
+.ol-tick:hover { border-color: var(--accent); }
+.ol-item { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; padding: 0 4px 11px 0; background: none; border: 0; border-bottom: 1px solid var(--border); text-align: left; color: var(--text); cursor: pointer; }
+.ol-t { font-size: 15px; line-height: 1.35; overflow-wrap: anywhere; }
+.ol-s { font-size: 12.5px; color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+
+/* One item, whole: a sheet from the bottom on the phone. */
+.ol-scrim { position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 60; }
+.ol-pane { position: fixed; left: 0; right: 0; bottom: 0; z-index: 61; max-height: 82vh; overflow: auto; background: var(--surface); border-top-left-radius: 22px; border-top-right-radius: 22px; padding: 22px 20px calc(24px + env(safe-area-inset-bottom)); }
+.ol-pane h3 { font: 400 28px/1.15 var(--font-display); margin: 6px 0 12px; color: var(--text); }
+.ol-pane h3.long { font: 400 18px/1.5 var(--font-ui); }
+.ol-t { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.ol-pane p { color: var(--text-dim); font-size: 15px; line-height: 1.6; margin: 0 0 20px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ol-k { font: 500 12px var(--font-ui); color: var(--text-faint); }
+.ol-x { position: absolute; top: 14px; right: 14px; width: 34px; height: 34px; border-radius: 50%; border: 0; background: var(--surface-hi); color: var(--text-dim); font-size: 20px; cursor: pointer; }
+.ol-acts { background: var(--surface-hi); border-radius: 14px; overflow: hidden; display: flex; flex-direction: column; }
+.ol-acts button { padding: 14px 16px; background: none; border: 0; border-bottom: 1px solid var(--border); text-align: left; font: 400 15px var(--font-ui); color: var(--text); cursor: pointer; }
+.ol-acts button:last-child { border-bottom: 0; }
+.ol-acts .mint { color: var(--accent); }
+.ol-acts .rose { color: #e25958; }
+
+/* Wide: list left, the item in a pane beside it, no scrim. */
+@media (min-width: 900px) {
+  .ol.has-pane { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 0.9fr); gap: 32px; }
+  .ol.has-pane .ol-scrim { display: none; }
+  .ol.has-pane .ol-pane { position: sticky; top: 12px; align-self: start; max-height: calc(100vh - 140px); border-radius: 18px; border: 1px solid var(--border); margin-top: 18px; }
+}

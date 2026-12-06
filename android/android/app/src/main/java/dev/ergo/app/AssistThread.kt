@@ -11,12 +11,14 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
+import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
-/* The last thing he asked from the bar, and its answer. He does not wait for it (The owner, 26 Oct:
-   "Do I have to wait for the agent to come back"): he sends and leaves, and the next time the bar
+/* The last thing he asked from the bar, and its answer. He does not wait for it: he sends and leaves, and the next time the bar
    opens it shows the thread. When the answer comes while the bar is closed, a quiet notification
    says so, and a tap opens the bar on it.
 
@@ -42,7 +44,20 @@ object AssistThread {
 
     private val main = Handler(Looper.getMainLooper())
     private val waiter = Executors.newSingleThreadExecutor()
-    private var watching = 0
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS).readTimeout(55, TimeUnit.SECONDS).build()
+    private class Watch(val thread: State) {
+        @Volatile var stopped = false
+        @Volatile var request: Call? = null
+        var worker: Future<*>? = null
+
+        fun stop() {
+            stopped = true
+            request?.cancel()
+            worker?.cancel(true)
+        }
+    }
+    private var watching: Watch? = null
 
     /* The open bar, if any. It hears the answer the moment it comes. */
     @Volatile var listener: ((State) -> Unit)? = null
@@ -75,7 +90,8 @@ object AssistThread {
     }
 
     fun clear(ctx: Context) {
-        watching++
+        watching?.stop()
+        watching = null
         ctx.getSharedPreferences("assist", Context.MODE_PRIVATE).edit().remove(KEY).apply()
         cancelNote(ctx)
     }
@@ -100,35 +116,45 @@ object AssistThread {
     }
 
     private fun watch(app: Context, t: State) {
-        val seq = ++watching
-        waiter.execute {
-            // Each ask waits up to 45 seconds on the laptop; keep asking until it answers, the
-            // thread changes, or half an hour has passed.
-            while (seq == watching && System.currentTimeMillis() - t.at < GIVE_UP_MS) {
+        val current = watching?.thread
+        if (current?.at == t.at && current.agent == t.agent && current.turns == t.turns) return
+        watching?.stop()
+        val watch = Watch(t)
+        watching = watch
+        val url = Daemon.base + "/api/assist/reply?agent=" + android.net.Uri.encode(t.agent) + "&turns=" + t.turns
+        watch.worker = waiter.submit {
+            // Each ask waits up to 45 seconds on the laptop.
+            while (!watch.stopped && System.currentTimeMillis() - t.at < GIVE_UP_MS) {
+                val request = client.newCall(Request.Builder().url(url).build())
+                watch.request = request
+                if (watch.stopped) { request.cancel(); break }
                 val text = try {
-                    val conn = URL(Daemon.base + "/api/assist/reply?agent=" +
-                        android.net.Uri.encode(t.agent) + "&turns=" + t.turns).openConnection() as HttpURLConnection
-                    conn.connectTimeout = 4000
-                    conn.readTimeout = 55_000
-                    val body = conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
-                    conn.disconnect()
-                    JSONObject(body).optString("text").takeIf { it.isNotBlank() && it != "null" }
-                } catch (e: Throwable) {
-                    Log.i(TAG, "no answer yet: $e")
-                    try { Thread.sleep(15_000) } catch (_: InterruptedException) {}
+                    request.execute().use { result ->
+                        if (!result.isSuccessful) error("reply request answered ${result.code}")
+                        val body = result.body?.string().orEmpty()
+                        JSONObject(body).optString("text").takeIf { it.isNotBlank() && it != "null" }
+                    }
+                } catch (e: Exception) {
+                    if (watch.stopped) break
+                    Log.i(TAG, "no answer yet: ${e.javaClass.simpleName}")
+                    try { Thread.sleep(15_000) } catch (_: InterruptedException) { break }
                     null
+                } finally {
+                    watch.request = null
                 }
                 if (text != null) {
                     main.post {
-                        if (seq != watching) return@post
+                        if (watching !== watch) return@post
+                        watching = null
                         val done = State(t.agent, t.name, t.question, t.turns, t.at, text.trim(), 0L)
                         put(app, done)
                         val bar = listener
                         if (bar != null) bar(done) else note(app, done)
                     }
-                    return@execute
+                    return@submit
                 }
             }
+            main.post { if (watching === watch) watching = null }
         }
     }
 

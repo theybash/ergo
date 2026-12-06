@@ -37,19 +37,15 @@ log = logs.get(__name__)
 HOUR = 3600
 NIGHT_FROM = (23, 30)       # no nag run starts from here...
 NIGHT_TO = (8, 0)           # ...until here, their local time
-# An alarm of the task this near the nag's time is the reminder already (The owner, 28 October 2026:
+# An alarm of the task this near the nag's time is the reminder already (
 # an alarm at 11:10, then the nag run's own at 11:12, "why did it ring 2 minutes later").
 ALARM_NEAR = 30 * 60
 GAP = 120                   # seconds between two runs, so a pile of late tasks is not one burst
 TIMEOUT = 300               # a nag run that takes longer than this is stopped
 MODEL = "haiku"
 
-DEFAULT_BRIEF = (
-    "No brief from the owner, so the house rule: the first reminder of the day is "
-    "an alarm on their phone (set_alarm), later ones a call (call_owner) an hour apart, at most two "
-    "calls a day for this task; after that, the next nag is tomorrow morning. Stop when they tick "
-    "it, drops it, says stop, or gives a reason or a time."
-)
+DEFAULT_BRIEF = "Remind once at the due time and again after 60 minutes if still open."
+
 
 PROMPT = """[nag run for task {id}, a fresh session]
 
@@ -63,10 +59,14 @@ What the earlier nag runs did, oldest first:
 Now: {now}.
 
 Do this, and nothing else:
-1. Run task_list. If the task is gone or ticked, or the log or the task says they said stop or
-   gave a reason or a time, do not remind them. Write that in the log, and for a time they gave, set
-   the next nag after it.
-2. Otherwise remind them once, so that their phone rings. A brief is not a reminder: it waits
+1. Run task_list. If the task is gone, ticked, or waiting for an Owed item, do not remind him.
+   Also stop if the log or task says he said stop or gave a reason or a time. Write that in the
+   log. For a time he gave, set the next nag after it.
+2. Use the reminder mode above. In note mode, call notify_owner with
+   task_id "{id}" and a short text. Never set_alarm or call in note mode.
+   {notification_policy}
+   If its notification limit is reached, leave the task on his list. Do not substitute an alarm.
+   Only in ring mode, remind him once so that his phone rings. A brief is not a reminder: it waits
    unheard until they next call the front desk, so never use brief to remind them, whatever the owner's
    brief says. The owner's brief says how to ring them, how often and when to stop: do exactly
    that. Add no reminder it does not ask for, and stop no sooner than it says; a brief with no
@@ -74,9 +74,9 @@ Do this, and nothing else:
    - No alarm yet today for this task: the reminder is an alarm. set_alarm with task_id "{id}",
      the hour and minute two minutes from now, and a label of the task in a few words. It rings
      even on silent, and they can snooze it, stop it, or type an answer to {owner} on it.
-   - An alarm already today: the reminder is a call, call_owner. Start it with "{owner}:" and say
-     the task in a few words.
-   Write "alarm" or "call" in your log line, so the next run can count. Never Telegram.
+   - An alarm already today: the reminder is another alarm, the same way. Never a call unless the
+     owner's brief asks for one: he does not pick up calls.
+   Write "notification", "alarm" or "call" in your log line, so the next run can count. Never Telegram.
 3. Before you finish, call task_nag with task_id "{id}", a note of one short line on what you did,
    and next_in_minutes for the next look: the gap the brief gives, or 60 when it gives none. If
    you did not remind them because the brief or the log says not to again today, the next look is
@@ -121,14 +121,26 @@ def waits_until(task):
     return by_day(when)
 
 
+def _starts_at(task):
+    return task.get("nag_from") or task.get("due")
+
+
 def due_at(task):
     """When this task's next nag run comes, or None for no nag."""
-    if task.get("nag_off") or not task.get("due"):
+    from . import reminders
+    if task.get("state") != "mine" or task.get("waits_for"):
         return None
-    # Their own tasks only. An owed item is someone else's promise, not a thing to nag them about.
-    if task.get("state") != "mine":
+    starts = _starts_at(task)
+    if reminders.mode(task) == "off" or task.get("nag_off") or not starts:
         return None
-    return task.get("nag_at") or task["due"]
+    if reminders.uses_notifications(task):
+        limit, used = reminders.policy(task)
+        if limit is not None and used >= limit:
+            if reminders.daily(task):
+                return (_dt.datetime.fromtimestamp(clock.now()) + _dt.timedelta(days=1)).replace(
+                    hour=8, minute=0, second=0, microsecond=0).timestamp()
+            return None
+    return task.get("nag_at") or starts
 
 
 def _open():
@@ -144,16 +156,19 @@ def _when(ts):
 
 def arm():
     """The one timer, for the next nag still to come."""
+    from . import quiet
+
     global _timer
     now = clock.now()
     coming = [w for w in (due_at(t) for t in _open()) if w]
+    end = quiet.until()
     with _lock:
         if _timer:
             _timer.cancel()
             _timer = None
         if not coming:
             return None
-        wait = max(1.0, min(coming) - now + 1.0)
+        wait = max(1.0, max(min(coming), end or 0) - now + 1.0)
         _timer = threading.Timer(wait, check)
         _timer.daemon = True
         _timer.start()
@@ -162,35 +177,49 @@ def arm():
 
 def check():
     """Every task whose nag is due: in the night or in calm mode it waits, otherwise it queues a
-    run. In quiet time it moves to the end. The next nag is set before the run starts, so a run
-    that dies still leaves one."""
-    from . import calm, quiet
+    run. In quiet time the timer waits for quiet to end. The next nag is set before the run
+    starts, so a run that dies still leaves one."""
     now = clock.now()
     for task in _open():
         when = due_at(task)
-        if not when or when > now or task["id"] in _waiting:
-            continue
+        if when and when <= now:
+            _check_task(task["id"], now)
+    arm()
+    return True
+
+
+def _check_task(task_id, now):
+    from . import calm, quiet, tasks
+    with _lock:
+        if task_id in _waiting:
+            return
+        _waiting.add(task_id)
+    queued = False
+    try:
+        task = tasks.get(task_id)
+        when = due_at(task) if task else None
+        if not when or when > now:
+            return
         night_ok = bool(task.get("night_ok"))
         if is_night(now) and not night_ok:
             _push(task, by_day(now))
             _tell_moved(task, by_day(now))
-            continue
+            return
         if calm.on():
             _push(task, now + HOUR)
-            continue
-        end = quiet.until()
-        if end:
-            _push(task, end + 1)
-            continue
+            return
+        if quiet.on():
+            return
         _push(task, now + HOUR if night_ok else by_day(now + HOUR))
         if _alarm_covers(task, now):
-            continue
-        with _lock:
-            _waiting.add(task["id"])
-        _queue.put(task["id"])
-        _start_worker()
-    arm()
-    return True
+            return
+        _queue.put(task_id)
+        queued = True
+    finally:
+        if not queued:
+            with _lock:
+                _waiting.discard(task_id)
+    _start_worker()
 
 
 def _push(task, ts):
@@ -220,7 +249,7 @@ def _alarm_covers(task, now):
 
 
 def _tell_moved(task, ts):
-    """The owner hears it at the moment the nag moves, so it can tell them (The owner, 20 Oct 2026:
+    """The owner hears it at the moment the nag moves, so it can tell them (
     the 23:45 call they asked for moved to 08:00 and nobody said so)."""
     from . import broker, owners
     try:
@@ -244,11 +273,19 @@ def _start_worker():
 
 def _work():
     import time
+    global _worker
     while True:
         try:
             task_id = _queue.get(timeout=5)
         except queue.Empty:
-            return
+            # Under the lock, so a nag queued while this worker stops is never left behind: either
+            # it is seen here, or _start_worker finds no worker and starts one.
+            with _lock:
+                if not _queue.empty():
+                    continue
+                if _worker is threading.current_thread():
+                    _worker = None
+                return
         try:
             run(task_id)
         except Exception:
@@ -263,10 +300,18 @@ def _work():
 # -- the run -----------------------------------------------------------------------
 
 def prompt(task, owner_name):
+    from . import reminders
+    limit, used = reminders.policy(task)
+    notification_policy = f"Notifications already sent: {used}. Limit: {limit if limit is not None else 'none, as the brief asks'}."
     lines = [f"- {_when(r['at'])}: {r['text']}" for r in (task.get("nag_log") or []) if r.get("at")]
-    due = _when(task["due"]) + (" (overdue)" if task["due"] < clock.now() else "")
-    return PROMPT.format(id=task["id"], owner=owner_name, title=task["title"], due=due,
-                         brief=task.get("brief") or DEFAULT_BRIEF,
+    deadline = task.get("due")
+    due = _when(deadline) if deadline else "no date set"
+    if deadline and deadline < clock.now():
+        due += " (overdue)"
+    return PROMPT.format(notification_policy=notification_policy, id=task["id"], owner=owner_name, title=task["title"], due=due,
+                         brief=("Reminder mode: " + reminders.mode(task) + ". This controls the channel, even if the brief says otherwise. "
+                                + ("Use notify_owner, never set_alarm. " if reminders.mode(task) == "note" else "Use set_alarm. ")
+                                + (task.get("brief") or DEFAULT_BRIEF)),
                          log="\n".join(lines) or "Nothing yet. This is the first nag.",
                          now=_when(clock.now()))
 
@@ -278,13 +323,29 @@ def run(task_id):
     # Looked at again as the run starts, not only when it was queued: a task moved to a later
     # time in between is not late any more, and a run then would set its own next nag and undo
     # the move. A nag is for a late task only.
-    if not task or not due_at(task) or task["due"] > clock.now() + 60:
+    if not task or not due_at(task) or _starts_at(task) > clock.now():
+        return None
+    # The same three walls check() applies, again as the run starts. Runs wait in a queue, two
+    # minutes apart and up to five each, so one queued at 23:20 could start after 23:30 and ring
+    # him in the night window, or start after he turned on calm mode or quiet time.
+    from . import calm, quiet
+    now = clock.now()
+    if is_night(now) and not task.get("night_ok"):
+        _push(task, by_day(now))
+        _tell_moved(task, by_day(now))
+        return None
+    if calm.on():
+        _push(task, now + HOUR)
+        return None
+    if quiet.on():
+        # The queued run already reserved a fallback time. Put it back on the due list.
+        _push(task, now)
         return None
     agent = owners.owner(task)
     rec = registry.get(agent)
     if not rec:
         return None
-    seen = len(task.get("nag_log") or [])
+    seen = task.get("nag_log") or []
     job = {"id": f"nag-{task_id}", "agent": agent, "model": MODEL,
            "task": f"Nag: {task['title']}", "timeout": TIMEOUT}
     started = clock.now()
@@ -297,7 +358,7 @@ def run(task_id):
     if reply or got.get("error"):
         cron._show(job, started, outcome, reply or f"The nag run did not finish: {got['error']}")
     after = tasks.get(task_id) or {}
-    if len(after.get("nag_log") or []) == seen and after.get("state") == "mine":
+    if (after.get("nag_log") or []) == seen and after.get("state") == "mine":
         first = (reply.strip().splitlines() or [""])[0]
         note = first if reply else f"nag run failed: {got.get('error') or 'no reply'}"
         try:
@@ -320,8 +381,8 @@ def spread():
     """Old late tasks with no nag yet get one at the next hour by day, a few minutes apart, so a
     pile of them never rings their phone at once. Once: after this each has its own time."""
     now = clock.now()
-    late = sorted([t for t in _open() if due_at(t) and not t.get("nag_at") and t["due"] <= now],
-                  key=lambda t: t["due"])
+    late = sorted([t for t in _open() if due_at(t) and not t.get("nag_at") and _starts_at(t) <= now],
+                  key=_starts_at)
     base = by_day((int(now // HOUR) + 1) * HOUR)
     for i, task in enumerate(late):
         _push(task, by_day(base + i * 5 * 60))
@@ -329,15 +390,18 @@ def spread():
 
 
 def on_task(event, payload):
+    # "released": a task held until an Owed item is done falls due when it is, and its timer must
+    # be armed then, not at the next unrelated task event.
     if (payload or {}).get("event") in ("mine", "owed", "moved", "ticked", "dismissed",
-                                         "reopened", "nag"):
+                                         "reopened", "nag", "reminder_mode", "released"):
         arm()
 
 
 def start():
-    from . import tasks
+    from . import quiet, tasks
     tasks.on_change(on_task)
-    spread()
+    if not quiet.on():
+        spread()
     arm()
 
 

@@ -70,7 +70,7 @@ Claude Code conversation. Say **login session** for the other one, never bare `s
 |---|---|---|---|
 | **crodex** | The repository and the project. Version two of the original crodex | Say **crodex v1** for the predecessor, never bare crodex | repo name |
 | **command center** | What the product calls itself on screen. The console and everything behind it | Not a second product. crodex is the repo, command center is the thing you look at | `commandcenter/` |
-| **console** | The trusted web page: cards, health, terminals | See the `shell` collision below | `web/` |
+| **console** | The trusted web page: cards, health, terminals | See the `shell` collision below | `web/` (old), `web-react/` (Ergo, live) |
 | **card** | One agent's rectangle on the dashboard | | `web/app.js` |
 | **view** | A screen an agent wrote for itself. One module per screen | Not the console's own pages. Only agents have views | `views/<id>/*.js` |
 | **page** | One view among several. Gets a tab, titled and ordered by its filename | Not a browser page. It is a frame inside the agent page | `config.pages` |
@@ -78,9 +78,12 @@ Claude Code conversation. Say **login session** for the other one, never bare `s
 | **wrapper** | The page the platform owns that holds a view and sets its policy | | `web/view.html` |
 | **capability** | Removed on 18 August. Agents hold their own keys and run their own servers | Do not reintroduce the word without reintroducing the design. `capabilities.py` was deleted on 19 August | gone |
 | **master** | The one agent the operator talks to by default, which can drive the others | Not a privilege. It is the only agent given the fleet tools, and any agent could reach the same interface with curl | `registry`, `tools.py` |
-| **tool** | Something an agent can call: an MCP server the daemon starts for it | Not a capability, and not the console's buttons. Say **the master's tools** for the fleet six | `tools.py` |
+| **tool** | Something an agent can call: an MCP server the daemon starts for it | Not a capability, and not the console's buttons. Say **the master's tools** for the fleet seven | `tools.py` |
 | **PA** | The agent holding the Google account. An ordinary agent, running as the operator | Not quarantined. It runs like every other agent, to keep things simple | `PRD.md`, unbuilt |
 | **operator** | The one person the console belongs to | Used throughout instead of a name, so the documents stay publishable | all `*.md` |
+
+Rows above that say `web/app.js` name the old console. In Ergo, the React app, the same things
+live under `web-react/src/screens/`, for example `screens/fleet/AgentCard.jsx` for the card.
 
 **The `view` collision, made on 19 August and named the same day.** A **view** is a screen an agent
 wrote, which is what the code and the `views/` directory have always meant. The operator's word for
@@ -116,7 +119,7 @@ on 18 August. The only remaining uses mean a command line, which is correct.
 | **missed** | A job that was due while the daemon was down, or interrupted by a restart | Not failed. A missed job did not run at all, and is never run late on its own | `cron.catch_up` |
 | **rerun** | Running a missed or finished job now, from the page or from Telegram | | `cron.run_now` |
 | **the code word** | `task succeeded` or `task failed`, on a line of its own, which the agent writes to end a job | Not a status the platform infers. Without it the run is recorded as unclear | `config.SUCCEEDED` |
-| **bridge** | A way in from outside the tailnet. Telegram now, WhatsApp later | Not the view bridge, which is the channel to a screen. Say **view bridge** for that | `telegram.py` |
+| **bridge** | A way in from outside the tailnet. Telegram, and WhatsApp since October 2026 | Not the view bridge, which is the channel to a screen. Say **view bridge** for that | `telegram.py`, `whatsapp.py` |
 | **published data** | Something an agent offers its screens by name, as a file or on its own server | Not a capability. Nothing is granted and nothing is refused | `data.py` |
 | **fetch** | The daemon retrieving an address because a screen has no network of its own | Not a permission and not a key holder. It attaches nothing and refuses no address | `fetch.py` |
 | **agent server** | A program an agent declares and the daemon keeps running, on a port the daemon assigned | Not the daemon. It is the agent's own code, and it outlives the agent's terminal | `servers.py` |
@@ -148,7 +151,7 @@ are records of a conversation rather than instructions, so they keep their own w
 
 | Term | Means | Not | Lives in |
 |---|---|---|---|
-| **his task** | A task on the operator's own list in Insights: one he does himself, or something owed to him | Not an agent's offer card. Those belong to the agent that offered them | `tasks.py`, `agent == "owner"` |
+| **his task** | A task on the operator's own list in Tasks (called Insights until November 2026): one he does himself, or something owed to him | Not an agent's offer card. Those belong to the agent that offered them | `tasks.py`, `agent == "owner"` |
 | **owner** (of a task) | The agent that keeps one of his tasks true: the agent that added it, else the home agent | Not who does the task. He does it; the owner keeps it current and reminds him | `owners.owner` |
 | **home agent** | The owner of a task he added himself: personal-assistant | | `owners.HOME` |
 | **slice** | The open tasks one owner owns | Not a view or a page | `owners.slice_lines` |
@@ -156,7 +159,7 @@ are records of a conversation rather than instructions, so they keep their own w
 | **hot** | A task that is overdue, or due within **hot hours**. A report about a hot task wakes its owner | Not urgent. **urgent** is a brief that rings his phone | `owners.is_hot` |
 | **hot hours** | How far ahead a task counts as hot. 24 unless he changes it on Config | | `tasks.hot_hours`, `var/tasks-settings.json` |
 | **falls due** | A task's due time passes while it is not ticked. That is a change, so the owner gets a report | Not a poll. One timer waits for the next due time | `owners.due_check` |
-| **take back** | An agent removing its own brief once it is out of date, so the front desk never says it | Not dismiss, which is his | `brief_take_back`, `/api/inbox/<id>/take_back` |
+| **take back** | An agent removing its own brief once it is out of date, so the front desk never says it | Not dismiss, which is his. The `brief` tool and the front desk were retired on 25 October 2026; an agent takes back a stale offer with `task_drop` | `/api/inbox/<id>/take_back` |
 | **quiet** | A held message he never sees on the card, such as a fresh job's result or a report about a task that is not hot | Not undelivered. It waits on purpose | `mailbox.hold(quiet=True)`, `broker.leave` |
 
 ## Forbidden synonyms
@@ -205,9 +208,8 @@ Say **tokens read**, not context, for the cumulative number on a card.
 
 ## Unresolved
 
-**`shell` in `PRD.md` and `DESIGN.md`.** The decision above is made and the sweep has not been done.
-Fourteen occurrences across the documents, several of them quoting the operator, which should stay
-as quotes. Offered twice and not yet approved.
+**`shell` in `PRD.md` and `DESIGN.md`.** Done. `DESIGN.md` has no use of the word, and `PRD.md`
+has one, which means a command line and is correct.
 
 **`chat` is doing two jobs.** It is the button that writes a message, and it was the name of the
 tab now called Terminal. `GRILL.md` and older parts of `PRD.md` still say chat for the tab. The

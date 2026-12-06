@@ -52,6 +52,14 @@ class Quota(harness.Case):
         quota.seen(event(0.9))
         self.assertEqual(self.notices(), [])
 
+    def test_a_notice_held_in_calm_mode_comes_once_calm_is_off(self):
+        """9 Nov 2026: held in calm mode, the notice was marked told and lost for the day."""
+        calm.save({"on": True})
+        quota.seen(event(0.9))
+        calm.save({"on": False})
+        quota.seen(event(0.91))
+        self.assertEqual(len(self.notices()), 1)
+
     def test_other_events_and_bad_rows_are_ignored(self):
         self.assertIsNone(quota.seen({"type": "result"}))
         self.assertIsNone(quota.seen({"type": "rate_limit_event", "rate_limit_info": "x"}))

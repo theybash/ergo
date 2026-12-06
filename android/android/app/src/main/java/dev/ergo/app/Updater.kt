@@ -15,16 +15,18 @@ import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.net.toUri
 import org.json.JSONObject
 import java.io.File
+import java.io.InputStream
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 /* The app updates itself from the daemon, when the build names an update address
    (-PupdateUrl=https://<laptop>/app/version.json). With none, this does nothing.
 
-   At start, and at most once an hour, it reads version.json next to the APK. When that names a
+   At start, and at most once a minute, it reads version.json next to the APK. When that names a
    higher versionCode than this app, it asks "Update ready, install?". A yes downloads the APK
    into the cache, checks its SHA-256 against version.json, and hands it to Android's installer.
    An APK whose hash does not match is deleted and never offered to the installer.
@@ -52,7 +54,7 @@ class Updater(activity: Activity) {
         busy = true
         io.execute {
             val offer = try {
-                JSONObject(fetch(BuildConfig.UPDATE_URL).decodeToString())
+                JSONObject(fetch(BuildConfig.UPDATE_URL) { it.bufferedReader().readText() })
             } catch (e: Exception) {
                 Log.i(TAG, "no update check: $e")
                 null
@@ -100,14 +102,22 @@ class Updater(activity: Activity) {
             val hour = System.currentTimeMillis() - 60 * 60 * 1000L
             dir.listFiles()?.filter { it.name != file.name && it.lastModified() < hour }?.forEach { it.delete() }
             val ok = try {
-                val body = fetch(apkUrl)
-                val got = MessageDigest.getInstance("SHA-256").digest(body).joinToString("") { "%02x".format(it) }
-                if (want.length == 64 && got == want) {
-                    file.writeBytes(body)
-                    true
-                } else {
-                    Log.w(TAG, "update refused: sha256 $got, version.json says $want")
-                    false
+                val temp = File.createTempFile("download-", ".apk", dir)
+                try {
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    fetch(apkUrl) { body ->
+                        temp.outputStream().use { out -> DigestInputStream(body, digest).copyTo(out) }
+                    }
+                    val got = digest.digest().joinToString("") { "%02x".format(it) }
+                    if (got == want) {
+                        if (!temp.renameTo(file)) error("Could not save the verified APK")
+                        true
+                    } else {
+                        Log.w(TAG, "update refused: sha256 $got, version.json says $want")
+                        false
+                    }
+                } finally {
+                    temp.delete()
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "update download failed: $e")
@@ -120,10 +130,7 @@ class Updater(activity: Activity) {
                         Log.i(TAG, "update verified: ${file.length()} bytes")
                         install(file)
                     }
-                    false -> {
-                        file.delete()
-                        toast("The update did not match its checksum. Nothing was installed.")
-                    }
+                    false -> toast("The update did not match its checksum. Nothing was installed.")
                     null -> toast("The update did not download. Try again later.")
                 }
             }
@@ -161,15 +168,14 @@ class Updater(activity: Activity) {
         const val APK = "application/vnd.android.package-archive"
         val io = Executors.newSingleThreadExecutor()
 
-        /* The whole body of a GET, or an exception. The APK is a few megabytes. */
-        fun fetch(url: String): ByteArray {
+        fun <T> fetch(url: String, read: (InputStream) -> T): T {
             val c = URL(url).openConnection() as HttpURLConnection
             c.connectTimeout = 10_000
             c.readTimeout = 30_000
             c.useCaches = false
             try {
                 if (c.responseCode != 200) error("HTTP ${c.responseCode} for $url")
-                return c.inputStream.use { it.readBytes() }
+                return c.inputStream.use(read)
             } finally {
                 c.disconnect()
             }

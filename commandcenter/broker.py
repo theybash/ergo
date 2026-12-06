@@ -31,7 +31,7 @@ from pathlib import Path
 
 from . import codex, config, logs, mailbox, registry
 from .chat import ChatEngine
-from .terminal import Terminal
+from .terminal import Terminal, side_denied
 
 log = logs.get(__name__)
 
@@ -42,12 +42,15 @@ _modes = {}              # agent id -> "chat" | "terminal"; missing means "off"
 _listeners = []          # called with (event name, payload) when anything changes
 _watchers = {}           # agent id -> [fn], called with each frame for that agent
 _due = set()             # agents with a check for urgent held messages already booked
+_held_waiters = {}
+_swaps = {}              # agent id -> lock for message delivery and engine swaps
 
 MODES = ("chat", "terminal", "off")
 
 # How long to wait for an engine to die before starting the other one. Five seconds is long for a
 # process that has been asked to stop, and short enough that a button does not feel stuck.
 CLOSE_WAIT = 5.0
+INTERRUPT_SETTLE = 5.0
 
 # What the chat tab is told when a typed message closes a live terminal and the chat engine takes
 # the conversation over. The person needs to know why the screen they were watching went away and
@@ -149,6 +152,36 @@ def _frame(agent_id, obj):
             pass
 
 
+# let subagents make noise when i am talking to them directly. A turn
+# he started himself, in the agent's own chat, ends with one quiet phone notification, unless it
+# ended so fast that he was surely still looking. Turns started by a job, a cord or another agent
+# stay silent, as before. Delegates too, though they may not notify him on their own.
+_his_turn = {}
+HIS_TURN_QUIET = 30            # a reply faster than this he saw arrive, so no notification
+
+
+def his_message(agent_id):
+    """He just sent this agent a message from the app."""
+    with _lock:
+        _his_turn[agent_id] = time.time()
+
+
+def _tell_done(agent_id):
+    with _lock:
+        sent = _his_turn.pop(agent_id, None)
+    if not sent or time.time() - sent < HIS_TURN_QUIET:
+        return None
+    from . import inbox, transcript
+    rec = registry.get(agent_id)
+    if not rec:
+        return None
+    said = " ".join(str(transcript.last_message(rec) or "").split())
+    line = said.split(". ")[0][:140] if said else "finished"
+    # fyi: the phone shows it as a plain notification, never as the full-screen reminder card.
+    return inbox.add(agent_id, f"{rec.get('name') or agent_id} is done: {line}", kind="note",
+                     urgency="fyi", judge=False)
+
+
 def _chat_frame(agent_id, obj):
     """A chat engine's frame to the watchers, and an ask to the inbox as well.
 
@@ -171,9 +204,21 @@ def _chat_frame(agent_id, obj):
             from . import askcheck, transcript
             rec = registry.get(agent_id)
             if rec and askcheck.enabled():
-                askcheck.turn_done(agent_id, str(transcript.last_message(rec) or ""), "chat")
+                askcheck.turn_done(agent_id, str(transcript.last_message(rec) or ""), "chat",
+                                   prompt=transcript.last_heard(rec))
         except Exception:
             log.exception("the ask check for %s failed", agent_id)
+        try:
+            _tell_done(agent_id)
+        except Exception:
+            log.exception("the done notification for %s failed", agent_id)
+        try:
+            from . import tasks as tasks_mod, taskreplies
+            tid = taskreplies.answered(agent_id)
+            if tid:
+                tasks_mod._emit("tasks", {"event": "replied", "task": {"id": tid}})
+        except Exception:
+            log.exception("the task reply mark for %s failed", agent_id)
         turn_ended(agent_id)
         return
     if kind not in ("ask", "ask_done"):
@@ -246,6 +291,11 @@ def state(agent_id):
 # configured, and taking away their own tools to add ours is not a trade anybody asked for.
 TOOLS = Path(__file__).resolve().parent / "tools.py"
 
+# all agents can drive the two Chrome profiles on his Mac, work (Profile 5)
+# and personal (Profile 3). Each runs Microsoft's Playwright MCP with its Chrome extension on the
+# Mac, bound to the Mac's loopback; the ergo-mac-chrome user service tunnels them here over SSH.
+ALLOWED = ["mcp__platform"]
+
 
 def write_tools_config(rec, run=None):
     """Write the MCP configuration for one agent and return its path.
@@ -264,6 +314,7 @@ def write_tools_config(rec, run=None):
         # Always loopback, never config.BIND: BIND is what the daemon listens on, which is every
         # interface, and an agent has no business dialling out to reach a process beside it.
         "PLATFORM_API": f"http://127.0.0.1:{config.PORT}",
+        "PLATFORM_RELOAD_FILE": str(config.VAR / "reload" / "current.json"),
         "PLATFORM_OWNER": config.OWNER,
         # A delegate's parent. Its tools leave out everything that reaches the owner.
         "PLATFORM_PARENT": rec.get("parent") or "",
@@ -271,11 +322,12 @@ def write_tools_config(rec, run=None):
     if run:
         env["PLATFORM_JOB"] = run["job"]
         env["PLATFORM_TRANSCRIPT"] = run["transcript"]
-    path.write_text(json.dumps({"mcpServers": {"platform": {
+    servers = {"platform": {
         "command": sys.executable or "python3",
         "args": [str(TOOLS)],
         "env": env,
-    }}}, indent=2))
+    }}
+    path.write_text(json.dumps({"mcpServers": servers}, indent=2))
     return path
 
 
@@ -326,18 +378,24 @@ def argv_for(rec, resume, tools_config=None, engine="terminal"):
         # permission dialog, so the master driving the fleet would need a keypress per call and a
         # 3am job using a tool would sit at a dialog until morning. Pre-approving is also honest
         # about what is already true, since an agent can reach the same HTTP interface with curl.
-        argv += ["--allowedTools", "mcp__platform"]
+        argv += ["--allowedTools", *ALLOWED]
+    # Apply the configured connector policy to each launch.
+    denied = side_denied(rec.get("cwd"))
+    if denied:
+        argv += ["--disallowedTools", *denied]
     if resume:
         argv += ["--resume", rec["session_id"]]
     else:
         argv += ["--session-id", rec["session_id"]]
     if rec.get("model"):
         argv += ["--model", rec["model"]]
+    if rec.get("effort"):
+        argv += ["--effort", rec["effort"]]
     # autocompact false on the record keeps Claude Code's own limit, near the full window. The owner
     # turned it off for the assistant and Juno on 15 October, until recall() can bring back what a
     # compaction drops.
-    if config.AUTOCOMPACT and rec.get("autocompact") is not False:
-        argv += ["--autocompact", config.AUTOCOMPACT]
+    if config.autocompact_for(rec):
+        argv += ["--autocompact", config.autocompact_for(rec)]
     if rec.get("permission_mode"):
         argv += ["--permission-mode", rec["permission_mode"]]
     # A display name makes the agent identifiable in Claude Code's own session list, so the
@@ -390,6 +448,8 @@ def start(agent_id):
     rec = registry.get(agent_id)
     if not rec:
         raise KeyError(agent_id)
+    if rec.get("archived"):
+        raise PermissionError(f"{agent_id} is archived. Revive it first.")
 
     if rec.get("unix_user"):
         # The quarantined agent holds credentials and runs as its own Unix user. Starting it
@@ -399,7 +459,10 @@ def start(agent_id):
         raise PermissionError(
             f"{agent_id} runs as {rec['unix_user']} and must be started in that user's own "
             "session, then registered with POST /api/agents/register")
-    with _lock:
+    if codex.is_codex(rec):
+        codex.check_wall(rec)
+
+    with _send_lock(agent_id), _lock:
         existing = _terminals.get(agent_id)
         if existing and existing.alive():
             return existing
@@ -409,8 +472,10 @@ def start(agent_id):
         # happens with the lock held, which is right here: a second terminal must not be spawned
         # while the first engine is still dying.
         leaving = _chats.pop(agent_id, None)
-        if leaving and leaving.alive():
-            _wait_gone(leaving)
+        if leaving and leaving.alive() and not _wait_gone(leaving):
+            if leaving.alive():
+                _chats[agent_id] = leaving
+            raise RuntimeError(f"{agent_id}'s chat engine is still running")
 
         from . import opencode, transcript
         if opencode.is_opencode(rec):
@@ -427,10 +492,13 @@ def start(agent_id):
             if codex.is_codex(rec):
                 # A Codex agent's terminal is the Codex interface, on its own conversation.
                 argv = codex.terminal_argv(rec)
+                # The same settings env and guard a Codex chat turn gets. See codex.run_env.
+                term = Terminal(agent_id, argv, rec["cwd"],
+                                env=codex.run_env(agent_id, rec["cwd"]), on_exit=_died)
             else:
                 trust_folder(rec["cwd"])
                 argv = argv_for(rec, resume, write_tools_config(rec))
-            term = Terminal(agent_id, argv, rec["cwd"], on_exit=_died)
+                term = Terminal(agent_id, argv, rec["cwd"], on_exit=_died)
         _terminals[agent_id] = term
 
     # A terminal is the mode, not merely a process in it. Waking an agent from a card, from cron
@@ -456,19 +524,32 @@ def start(agent_id):
 
 
 def _deliver_held(agent_id, term):
-    if not _wait_for_prompt(term, cap=45.0):
-        return
-    msgs = mailbox.take(agent_id)
-    prompt = mailbox.merged(msgs)
-    if not prompt:
-        return
-    if term.submit(prompt):
-        registry.touch(agent_id)
-        _emit("agent.message", {"agent": agent_id, "delivered": len(msgs)})
-    else:
-        # Put them back rather than lose them. A failed delivery is a delay; a dropped message is
-        # The owner wondering why the agent ignored them.
-        _put_back(agent_id, msgs)
+    from . import codex
+    codex_terminal = codex.is_codex(registry.get(agent_id))
+    with _lock:
+        if _held_waiters.get(agent_id) is term:
+            return
+        _held_waiters[agent_id] = term
+    try:
+        while term.alive() and get(agent_id) is term and mailbox.waiting(agent_id, everything=True):
+            if not _wait_for_prompt(term, cap=45.0, codex_terminal=codex_terminal):
+                continue
+            with _send_lock(agent_id):
+                if get(agent_id) is not term:
+                    return
+                if not _terminal_quiet(term, config.PROMPT_QUIET):
+                    continue
+                msgs = mailbox.peek(agent_id)
+                prompt = mailbox.merged(msgs)
+                if prompt and term.submit(prompt):
+                    _acknowledge(agent_id, msgs)
+                    registry.touch(agent_id)
+                    _emit("agent.message", {"agent": agent_id, "delivered": len(msgs)})
+                return
+    finally:
+        with _lock:
+            if _held_waiters.get(agent_id) is term:
+                _held_waiters.pop(agent_id)
 
 
 def _discover_opencode(agent_id, term):
@@ -541,6 +622,8 @@ def start_chat(agent_id):
     rec = registry.get(agent_id)
     if not rec:
         raise KeyError(agent_id)
+    if rec.get("archived"):
+        raise PermissionError(f"{agent_id} is archived. Revive it first.")
     if rec.get("unix_user"):
         # The same quarantine as start(). A headless process is still a process owned by another
         # Unix user, and the console still has no password for it.
@@ -682,25 +765,17 @@ def switch(agent_id, want):
     if not rec:
         raise KeyError(agent_id)
 
-    # Recorded first, so every browser watching hears the mode at once instead of after a process
-    # has been spawned and waited for.
-    _set_mode(agent_id, want)
-
-    if want == "terminal":
-        with _lock:
-            engine = _chats.get(agent_id)
-            term = _terminals.get(agent_id)
-        # The only swap a switch is allowed to make, and start() is what makes it: it takes the
-        # chat engine out of the dictionary and waits for the process to really be gone before it
-        # spawns the pty. That wait is not optional. Two claude processes on one session id write
-        # two files, and one session file is the only thing that keeps the terminal and the chat
-        # showing one conversation.
-        #
-        # Nothing alive means nothing starts, which is the sleeping agent staying asleep. A
-        # terminal that is already running is already what was asked for.
-        if engine and engine.alive() and not (term and term.alive()):
-            start(agent_id)
-    return mode(agent_id)
+    with _send_lock(agent_id):
+        if want == "terminal":
+            with _lock:
+                engine = _chats.get(agent_id)
+                term = _terminals.get(agent_id)
+            # Only start a terminal here if it replaces a live chat. If the chat cannot
+            # close, leave its mode in place so the next message can still reach it.
+            if engine and engine.alive() and not (term and term.alive()):
+                start(agent_id)
+        _set_mode(agent_id, want)
+        return mode(agent_id)
 
 
 def stop(agent_id):
@@ -713,18 +788,36 @@ def stop(agent_id):
     again. The mode is left alone in both cases, because halting a task is not leaving the tab it
     was typed in.
     """
-    term = get(agent_id)
-    if term and term.alive():
-        return bool(term.interrupt())
-    engine = chat(agent_id)
-    if not engine:
-        return False
-    reply = engine.request("interrupt")
-    if reply and reply.get("subtype") == "success":
-        return True
-    # No acknowledgement means the process is not listening, so it goes, which is what slice one
-    # did every time.
-    return bool(_wait_gone(engine))
+    # The fallback can close this engine. Let it finish before the next send.
+    with _send_lock(agent_id):
+        term = get(agent_id)
+        if term and term.alive():
+            return bool(term.interrupt())
+        engine = chat(agent_id)
+        if not engine:
+            return False
+        checkpoint = None
+        if isinstance(engine, ChatEngine) and engine.working():
+            checkpoint = (engine.stream.result_count, engine.last_input)
+        reply = engine.request("interrupt")
+        if reply and reply.get("subtype") == "success":
+            if checkpoint is not None:
+                timer = threading.Timer(INTERRUPT_SETTLE, _finish_interrupt, args=(engine, checkpoint))
+                timer.daemon = True
+                timer.start()
+            return True
+        # No acknowledgement means the process is not listening, so it goes, which is what slice one
+        # did every time.
+        return bool(_wait_gone(engine))
+
+
+def _finish_interrupt(engine, checkpoint):
+    agent_id = engine.agent_id
+    with _send_lock(agent_id):
+        if (chat(agent_id) is engine and engine.working()
+                and (engine.stream.result_count, engine.last_input) == checkpoint):
+            log.warning("%s acknowledged stop without settling the turn", agent_id)
+            _wait_gone(engine)
 
 
 # -- answering what Claude asks ---------------------------------------------------
@@ -839,6 +932,11 @@ def sleep(agent_id, force=False):
     return True
 
 
+def _send_lock(agent_id):
+    with _lock:
+        return _swaps.setdefault(agent_id, threading.RLock())
+
+
 def send(agent_id, text, wake=False):
     """Give an agent a message. Returns "sent", "held", or False.
 
@@ -850,9 +948,28 @@ def send(agent_id, text, wake=False):
     Pass wake=True when the message is the reason to wake it, as a cord does: a cord needs an
     answer now, and holding one would leave the cord waiting for ever.
     """
-    term = get(agent_id)
-    live = bool(term and term.alive())
+    with _send_lock(agent_id):
+        return _send(agent_id, text, wake)
 
+
+def send_held(agent_id, message_id):
+    """Send the waiting batch now if it still includes the chosen message."""
+    with _send_lock(agent_id):
+        if not mailbox.prioritize(agent_id, message_id):
+            return None
+        return _send(agent_id, "", wake=True)
+
+
+def withdraw_held(agent_id, text):
+    """Cancel one job prompt that has not reached its engine."""
+    with _send_lock(agent_id):
+        rows = [row for row in mailbox.peek(agent_id) if row["text"] == text]
+        if rows:
+            _acknowledge(agent_id, rows[:1])
+            _emit("agent.held", {"agent": agent_id, "waiting": mailbox.waiting(agent_id)})
+
+
+def _send(agent_id, text, wake):
     # Chat mode always uses the chat engine. Chat goes to `claude -p`, terminal is the terminal,
     # and that boundary holds even when the other engine is the one that happens to be running.
     #
@@ -871,40 +988,23 @@ def send(agent_id, text, wake=False):
     # This belongs here and nowhere else. Typing is a person deciding. Opening a tab is not, which
     # is why switch() still starts nothing and stops nothing.
     # An OpenCode agent always talks through the chat path. Its terminal is OpenCode's screen
-    # app, and text typed into that screen never reached the agent's session (Aadarsh's Loki,
+    # app, and text typed into that screen never reached the agent's session (Alex's Loki,
     # 26 Oct: every message sat at "sending", then "not in the record yet"). One `opencode run`
     # per message lands in the session every time.
-    from . import opencode
-    if mode(agent_id) == "chat" or opencode.is_opencode(registry.get(agent_id)):
-        if live and term.working():
-            # The one case that does not swap. A terminal running a command has work in it, and
-            # killing it throws that work away, which is a different thing from closing an idle
-            # one. An agent stopped at a question in the interface reads as not working, because
-            # silence is the readiness signal, so that one is swapped and the unanswered question
-            # goes with it. That is meant: the question was never answered, so nothing is lost but
-            # the asking.
-            mailbox.hold(agent_id, text, urgent=wake)
-            registry.touch(agent_id)
-            _frame(agent_id, {"t": "note", "text": BUSY_NOTE if wake else BUSY_NOTE_QUIET})
-            _emit("agent.held", {"agent": agent_id, "waiting": mailbox.waiting(agent_id)})
-            # Booked now as well as at the turn's end. Busy is read from output in the last
-            # second, so a redraw can look like work, and then no turn ends to send it.
-            turn_ended(agent_id)
-            return "held"
-        if live:
-            # Said before the wait, so the person reads why while it happens rather than after.
-            _frame(agent_id, {"t": "note", "text": SWAP_NOTE})
-            # Dropped from the record first, the same as start() drops the chat engine, so nothing
-            # asking which engine an agent has is handed a terminal that is on its way out.
-            with _lock:
-                _terminals.pop(agent_id, None)
-            # The wait is not optional. `--resume` on a session another process is still holding
-            # starts a copy of the conversation, and two copies write two files, which is the one
-            # way to break the thing that keeps the terminal and the chat showing one thing.
-            _wait_gone(term)
-        # The common case is still the plain one: agents are grey most of the time, and the
-        # message is what spawns the chat engine.
-        return _send_chat(agent_id, text)
+    # A Codex agent always talks through the chat path too, one `codex exec --json` per message,
+    # the same process the Codex SDK runs. Its terminal is Codex's screen app, and a send there
+    # waits for the input box. Any menu Codex draws first, such as "Update available", covers the
+    # box, nobody presses it, and the message is held for good. That stopped Researcher's two new
+    # delegates and Research's on 2 Dec 2026. the owner had asked for the SDK. Its chat runs never
+    # stop to ask (approval_policy "never"), so the reason terminals stay the default for Claude
+    # agents does not hold for Codex.
+    from . import codex, opencode
+    rec = registry.get(agent_id)
+    if mode(agent_id) == "chat" or opencode.is_opencode(rec) or codex.is_codex(rec):
+        return _send_chat_mode(agent_id, text, wake)
+
+    term = get(agent_id)
+    live = bool(term and term.alive())
 
     # The terminal path. A wake here opens a terminal rather than a chat engine, and it still
     # does. The chat engine can now ask, so a Bash call is no longer quietly refused, but an ask
@@ -924,17 +1024,64 @@ def send(agent_id, text, wake=False):
     # cord to an agent woken half a minute earlier reported "sent" and the text never appeared on
     # its screen. The same text sent later arrived.
     #
-    # It costs almost nothing when there is nothing to wait for. A terminal that has been quiet
-    # returns at once, because silence is the readiness signal.
-    _wait_for_prompt(term)
-    full, held = _with_held(agent_id, text)
-    ok = term.submit(full)
-    if ok:
+    codex_terminal = codex.is_codex(rec)
+    if not _wait_for_prompt(term, codex_terminal=codex_terminal):
+        if text:
+            mailbox.hold(agent_id, text, urgent=wake)
         registry.touch(agent_id)
-        _emit("agent.message", {"agent": agent_id})
-    else:
-        _put_back(agent_id, held)
-    return "sent" if ok else False
+        log.warning("%s terminal did not reach its prompt. Message held", agent_id)
+        _emit("agent.held", {"agent": agent_id, "waiting": mailbox.waiting(agent_id)})
+        if term.alive():
+            threading.Thread(target=_deliver_held, args=(agent_id, term),
+                             name=f"mail-{agent_id}", daemon=True).start()
+        return "held"
+    full, held = _with_held(agent_id, text)
+    if not full or not term.submit(full):
+        return False
+    _acknowledge(agent_id, held)
+    registry.touch(agent_id)
+    _emit("agent.message", {"agent": agent_id})
+    return "sent"
+
+
+def _send_chat_mode(agent_id, text, wake):
+    """send() for an agent in chat mode, run under the agent's swap lock."""
+    term = get(agent_id)
+    live = bool(term and term.alive())
+    if live and term.working():
+        # The one case that does not swap. A terminal running a command has work in it, and
+        # killing it throws that work away, which is a different thing from closing an idle
+        # one. An agent stopped at a question in the interface reads as not working, because
+        # silence is the readiness signal, so that one is swapped and the unanswered question
+        # goes with it. That is meant: the question was never answered, so nothing is lost but
+        # the asking.
+        if text:
+            mailbox.hold(agent_id, text, urgent=wake)
+        registry.touch(agent_id)
+        _frame(agent_id, {"t": "note", "text": BUSY_NOTE if wake else BUSY_NOTE_QUIET})
+        _emit("agent.held", {"agent": agent_id, "waiting": mailbox.waiting(agent_id)})
+        # Booked now as well as at the turn's end. Busy is read from output in the last
+        # second, so a redraw can look like work, and then no turn ends to send it.
+        turn_ended(agent_id)
+        return "held"
+    if live:
+        # Said before the wait, so the person reads why while it happens rather than after.
+        _frame(agent_id, {"t": "note", "text": SWAP_NOTE})
+        # Dropped from the record first, the same as start() drops the chat engine, so nothing
+        # asking which engine an agent has is handed a terminal that is on its way out.
+        with _lock:
+            _terminals.pop(agent_id, None)
+        # The wait is not optional. `--resume` on a session another process is still holding
+        # starts a copy of the conversation, and two copies write two files, which is the one
+        # way to break the thing that keeps the terminal and the chat showing one thing.
+        if not _wait_gone(term):
+            with _lock:
+                if term.alive():
+                    _terminals[agent_id] = term
+            return False
+    # The common case is still the plain one: agents are grey most of the time, and the
+    # message is what spawns the chat engine.
+    return _send_chat(agent_id, text)
 
 
 def leave(agent_id, text):
@@ -951,9 +1098,11 @@ def leave(agent_id, text):
 
 def _with_held(agent_id, text):
     """The message with anything waiting in the mailbox put in front of it, oldest first."""
-    held = mailbox.take(agent_id)
+    held = mailbox.peek(agent_id)
     if not held:
         return text, []
+    if not text:
+        return mailbox.merged(held), held
     if len(held) == 1:
         before = "[A message that arrived before this one]\n\n" + held[0]["text"]
     else:
@@ -961,23 +1110,52 @@ def _with_held(agent_id, text):
     return f"{before}\n\n[Now]\n\n{text}", held
 
 
-def _put_back(agent_id, held):
-    # A failed delivery is a delay; a dropped message is the agent never hearing it.
-    for m in held:
-        mailbox.hold(agent_id, m["text"], quiet=m.get("quiet", False), ts=m.get("ts"),
-                     urgent=m.get("urgent", False))
+def _acknowledge(agent_id, held):
+    try:
+        mailbox.acknowledge(agent_id, held)
+    except OSError:
+        # The engine accepted it. Leave the saved batch for retry if the disk write fails.
+        log.exception("mailbox: delivered batch for %s could not be cleared", agent_id)
+
+
+# Agents whose model, effort or context size changed while a turn was running. The running engine
+# was started with the old flags, so it closes when the turn ends, and the next message starts it
+# again with the new ones (he picked Fable 5.2 and Researcher still answered "I am on
+# Opus 5.5").
+_respawn = set()
+
+
+def settings_changed(agent_id):
+    """The model, effort or context size changed. Claude Code reads those only when it starts, so
+    an idle engine closes now and a busy one when its turn ends. The conversation stays on disk;
+    the next message resumes it with the new flags."""
+    with _lock:
+        engines = [e for e in (_terminals.get(agent_id), _chats.get(agent_id)) if e and e.alive()]
+    if not engines:
+        return "next start"
+    if any(e.working() for e in engines):
+        with _lock:
+            _respawn.add(agent_id)
+        return "after this turn"
+    sleep(agent_id)
+    return "now"
 
 
 def turn_ended(agent_id):
     """An agent's turn ended. If an urgent message waits, send it as the next turn.
 
-    The owner, 19 October 2026: "Some things are time sensitive and should not wait for my prompt."
+    "Some things are time sensitive and should not wait for my prompt."
     A message sent with wake to an agent mid task is held, and before this it went in only with
     his next message, hours later for a task report or an alarm check. Quiet ones still wait.
 
     The check runs SETTLE seconds later, once per agent however often this is called, so a turn
     that ends and starts again at once is not raced.
     """
+    with _lock:
+        due = agent_id in _respawn
+        _respawn.discard(agent_id)
+    if due:
+        sleep(agent_id)
     _book(agent_id, SETTLE)
 
 
@@ -994,29 +1172,21 @@ def _book(agent_id, delay):
 
 
 def _send_urgent(agent_id):
-    with _lock:
-        _due.discard(agent_id)
-        engines = (_terminals.get(agent_id), _chats.get(agent_id))
-    # An agent that fell asleep gets everything when it next wakes, as before.
-    if not awake(agent_id):
-        return
-    # A new turn began, so this waits for its end. A chat engine always says when a turn ends.
-    # A terminal says so only through the console feed, so it is looked at again as well.
-    if any(e and e.working() for e in engines):
+    with _send_lock(agent_id):
+        with _lock:
+            _due.discard(agent_id)
+            engines = (_terminals.get(agent_id), _chats.get(agent_id))
+        if not awake(agent_id) or not mailbox.urgent(agent_id):
+            return
+        if any(e and e.working() for e in engines):
+            _book(agent_id, RECHECK)
+            return
+        try:
+            if _send(agent_id, "", wake=True):
+                return
+        except Exception:
+            log.exception("mailbox: urgent delivery to %s failed", agent_id)
         _book(agent_id, RECHECK)
-        return
-    if not mailbox.urgent(agent_id):
-        return
-    # Taken in one step, so the owner's own message at the same instant either takes them first and
-    # this finds none, or finds none itself and goes alone. Either way each goes in once.
-    msgs = mailbox.take(agent_id)
-    prompt = mailbox.merged(msgs)
-    if not prompt:
-        return
-    outcome = send(agent_id, prompt, wake=True)
-    if not outcome:
-        _put_back(agent_id, msgs)
-    # "held" means a turn started in between, and send held the prompt again as urgent.
 
 
 def _send_chat(agent_id, text):
@@ -1027,40 +1197,52 @@ def _send_chat(agent_id, text):
     typed at a sleeping agent has nowhere to land. A chat engine has neither problem. It reads a
     line off stdin whenever it arrives, and starting it is what the message does.
     """
-    engine = start_chat(agent_id)
-    # The line fed on stdin is never echoed back on stdout, so nothing in the stream says what
-    # the operator typed. The transcript has it a moment later; until then this frame is what the
-    # browser draws, and a message that appears the instant it is sent is the whole feel of a chat.
-    _frame(agent_id, {"t": "echo", "text": text})
     full, held = _with_held(agent_id, text)
-    if not engine.say(full):
-        _put_back(agent_id, held)
+    if not full:
         return False
+    engine = start_chat(agent_id)
+    # The line fed on stdin is never echoed back on stdout.
+    _frame(agent_id, {"t": "echo", "text": text or full})
+    if not engine.say(full):
+        return False
+    _acknowledge(agent_id, held)
     registry.touch(agent_id)
     _emit("agent.message", {"agent": agent_id})
     return "sent"
 
 
-def _wait_for_prompt(term, cap=None, quiet=None):
-    """Wait for the interface to draw itself and go quiet, then give up and send anyway.
+def _terminal_quiet(term, quiet):
+    last_output = term.last_output
+    last_input = getattr(term, "last_input", 0) or 0
+    return bool(last_output and time.time() - max(last_output, last_input) > quiet)
 
-    Silence is the readiness signal, because the interface animates while it is busy. The cap
-    matters as much as the signal: a startup that keeps painting, or a question waiting for a
-    keypress, would otherwise hold the message forever. Sending into a not-quite-ready prompt
-    is recoverable and visible in the terminal; waiting for ever is neither.
-    """
-    cap = config.PROMPT_WAIT if cap is None else cap
+
+def _wait_for_prompt(term, cap=None, quiet=None, codex_terminal=False):
+    """Wait for a quiet terminal. Codex must first draw its normal composer."""
+    from . import codex
+
+    ready = not codex_terminal or term.codex_prompt_drawn
+    if cap is None:
+        cap = config.PROMPT_WAIT if ready else config.CODEX_PROMPT_WAIT
     quiet = config.PROMPT_QUIET if quiet is None else quiet
-    deadline = time.time() + cap
-    while time.time() < deadline:
+    deadline = time.monotonic() + cap
+    checked = None
+    while time.monotonic() < deadline:
         if not term.alive():
             return False
-        # No output at all means the process has not drawn its interface yet, which is exactly when
-        # typing would be lost. So that waits, and the cap is what stops it waiting for ever.
-        if term.last_output and (time.time() - term.last_output) > quiet:
+        last_output = term.last_output
+        if not _terminal_quiet(term, quiet):
+            time.sleep(0.1)
+            continue
+        if ready:
             return True
+        if last_output != checked:
+            checked = last_output
+            if codex.terminal_prompt_drawn(term.recent_output()):
+                term.codex_prompt_drawn = True
+                return True
         time.sleep(0.1)
-    return term.alive()
+    return False
 
 
 def snapshot():
@@ -1086,8 +1268,9 @@ def restore(limit=None):
     # Not OpenCode agents: their chat engine starts on the first message, and a terminal woken
     # here would only be closed again by it.
     from . import opencode
-    want = [a for a in status.were_awake() if registry.get(a) and not awake(a)
-            and not opencode.is_opencode(registry.get(a))]
+    want = [a for a in status.were_awake()
+            if (rec := registry.get(a)) and not rec.get("archived") and not awake(a)
+            and not opencode.is_opencode(rec)]
     if not want:
         return []
     limit = int(limit or config.WAKE_AT_ONCE)
@@ -1128,4 +1311,6 @@ def reset():
         _modes.clear()
         _watchers.clear()
         _due.clear()
+        _held_waiters.clear()
+        _respawn.clear()
     _listeners.clear()

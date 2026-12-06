@@ -1,0 +1,13 @@
+/* His Q&A replies, from qa-chat-mock.png. */
+.qab { max-width: min(86%, 520px); margin-left: auto; background: var(--you, #2b2826); border-radius: 18px; border-bottom-right-radius: 6px; padding: 6px 6px 10px; }
+.qab-head { display: flex; justify-content: space-between; gap: 10px; margin: 0; padding: 4px 8px 6px; font-size: 11.5px; color: var(--text-dim, #a39d97); }
+.qab-head b { font-weight: 500; color: var(--text); }
+.qab-pair { padding: 0 8px; }
+.qab-pair + .qab-pair { margin-top: 10px; }
+.qab-q { margin: 0; padding: 6px 10px; border-left: 2px solid var(--accent, #5ad4a8); border-radius: 8px; background: rgba(0, 0, 0, 0.18); font-size: 12.5px; line-height: 1.4; color: var(--text-dim, #a39d97); }
+.qab-q span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.qab-q.quiet { border-left-color: var(--border-hi, #4a4440); margin-bottom: 6px; background: var(--surface, #171514); }
+.qab-a { margin: 0; padding: 6px 4px 0; font-size: 14.5px; line-height: 1.45; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.qab-more { margin: 10px 12px 0; padding: 0; border: 0; background: none; color: var(--text-dim, #a39d97); font: inherit; font-size: 12.5px; cursor: pointer; }
+.qab-reply { max-width: min(92%, 620px); }
+.qab-text { margin: 0; font-size: 15px; line-height: 1.5; color: var(--text); white-space: pre-wrap; }

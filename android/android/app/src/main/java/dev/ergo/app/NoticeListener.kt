@@ -44,6 +44,11 @@ class NoticeListener : NotificationListenerService() {
         main.removeCallbacks(retry)
     }
 
+    override fun onDestroy() {
+        main.removeCallbacks(retry)
+        super.onDestroy()
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         try {
             val item = sbn?.let { read(it) } ?: return

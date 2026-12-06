@@ -8,15 +8,15 @@
    the whole text, and Yes, No and Prompt. A finished task waits for his Yes, which closes it, or
    his No, which opens the agent's chat with the task quoted so he can say what is missing.
 
-   Done and dropped tasks are not drawn at all (from user feedback: they "cause a bunch of
-   clutter").
+   Completed and dropped tasks are hidden.
 
    No count anywhere: nothing here adds to the red numeral on the Insights tab. */
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import cc from '../../data/api'
 import useFleet from '../../data/useFleet'
 import useTasks from '../../data/tasksStore'
+import { onReplied } from '../../data/fleetStore'
 import { pinTask } from '../../data/taskPin'
 import { showsIn } from '../../shell/views'
 import { faceColour } from '../../data/faceColour'
@@ -26,6 +26,8 @@ import './board.css'
 import '../feed/feed.css'
 import Swipe from '../../primitives/Swipe'
 import OpenFile from './OpenFile'
+import TaskReminders from './TaskReminders'
+import TaskTalk from './TaskTalk'
 
 const ME = 'owner'
 const HOME = 'personal-assistant'
@@ -74,9 +76,9 @@ function useHold(onTap, onHold) {
     onPointerUp: end,
     onPointerCancel: end,
     onContextMenu: function (e) { if (onHold) { e.preventDefault(); end(); held.current = true; onHold() } },
-    onClick: function () {
+    onClick: function (event) {
       if (held.current) { held.current = false; return }
-      onTap()
+      onTap(event.currentTarget)
     },
   }
 }
@@ -125,8 +127,7 @@ function Pick({ task, agents, onPick, onClose }) {
   )
 }
 
-/* Dropping one of his tasks asks first, in a sheet like the others (from user feedback: the
-   toast that asked was "extremely ugly"). Keep is the easy thumb; Drop is red. */
+/* The sheet asks for confirmation before dropping a task. */
 function DropSheet({ task, owner, onKeep, onDrop }) {
   useBackClose(true, onKeep)
   return (
@@ -234,39 +235,100 @@ function AddSheet({ title, agents, onAdd, onClose }) {
    Yes closes it, No opens its chat with the task quoted to say what is missing, and Prompt opens
    the chat to talk about it. For his own, Done ticks it off. A task from the Done list can only
    be taken up again. */
+function useWide() {
+  const query = '(min-width: 900px)'
+  const [wide, setWide] = useState(function () { return window.matchMedia(query).matches })
+  useEffect(function () {
+    const m = window.matchMedia(query)
+    const on = function () { setWide(m.matches) }
+    m.addEventListener('change', on)
+    return function () { m.removeEventListener('change', on) }
+  }, [])
+  return wide
+}
+
 function Page({ task, onClose, onYes, onNo, onPrompt, onTick, onBack }) {
   useBackClose(!!task, onClose)
+  const wide = useWide()
   if (!task) { return null }
   const mine = task.agent === ME
   const finished = task.state === 'closed' || task.state === 'ticked'
   const plan = task.plan_state === 'ready' ? task.plan || [] : []
+  const talk = mine && task.state !== 'owed' && task.kind !== 'owed'
+  const bar = (
+    <div className="toolview-bar">
+      <span className="toolview-name">{task.state === 'owed' || task.kind === 'owed'
+        ? 'Owed to you by ' + (task.who || 'someone')
+        : mine ? 'Your task' : task.agent_name}</span>
+      <button type="button" className="toolview-x" aria-label="Close" onClick={onClose}>×</button>
+    </div>
+  )
+  const extra = (
+    <>
+      {task.source ? <p className="bd-page-line">From {task.source}</p> : null}
+      {task.deliverable ? <p className="bd-page-line">You get: {task.deliverable}</p> : null}
+      {plan.length ? (
+        <ol className="tk-steps">{plan.map(function (p, i) { return <li key={i}>{p}</li> })}</ol>
+      ) : null}
+      {task.result ? (
+        <>
+          <p className="toolview-head">Result</p>
+          <p className="bd-page-result">{task.result}</p>
+        </>
+      ) : null}
+      {task.result_file ? (
+        <OpenFile agent={task.agent} name={task.result_file} />
+      ) : null}
+    </>
+  )
+  /* His own task: its activity and a reply box (mock D). The details are
+     one grey line; the box sits on the bottom edge. On the laptop the card stands beside the list,
+     and the details, the reminder and Done move to a column on the right. */
+  if (talk) {
+    const found = task.by && task.by !== ME ? task.by_name : ''
+    const meta = [task.due ? 'Due ' + due(task.due) : '', found ? 'Found by ' + found : ''].filter(Boolean).join(' · ')
+    return (
+      <div className="toolview bd-pg" role="dialog" aria-label="Task">
+        {bar}
+        <div className="bd-pg-body">
+          <div className="bd-pg-main">
+            <TaskTalk key={'talk' + task.id} task={task} canReply={!finished} onDone={onTick} showDone={!wide} wide={wide}>
+              <h2 className="bd-pg-title">{task.title}</h2>
+              {!wide && meta ? <p className="bd-pg-meta">{meta}</p> : null}
+              {extra}
+              {/* Keyed by the task, so a time picked for one task can never be saved on the next one
+                  shown (Alarm on Asha's father booked Example City's task). */}
+              {!wide && !finished ? <TaskReminders key={task.id} task={task} history /> : null}
+              {finished ? (
+                <div className="bd-page-acts">
+                  <button type="button" className="tk-b tk-yes" onClick={onBack}>Bring it back</button>
+                  <button type="button" className="tk-b" onClick={onPrompt}>Take it up again</button>
+                </div>
+              ) : null}
+            </TaskTalk>
+          </div>
+          {wide ? (
+            <aside className="bd-pg-side" aria-label="Task settings">
+              {task.due ? <><p className="bd-pg-k">Due</p><p className="bd-pg-v">{due(task.due).replace(/^by /, '')}</p></> : null}
+              {found ? <><p className="bd-pg-k">Found by</p><p className="bd-pg-v">{found}</p></> : null}
+              {task.created ? <><p className="bd-pg-k">Added</p><p className="bd-pg-v">{entered(task.created).replace(/^today$/, 'Today')}</p></> : null}
+              {!finished ? <><p className="bd-pg-k">Reminder</p><TaskReminders key={task.id} task={task} history /></> : null}
+              {!finished ? <button type="button" className="tt-done" onClick={onTick}>Done</button> : null}
+            </aside>
+          ) : null}
+        </div>
+      </div>
+    )
+  }
   return (
     <div className="toolview" role="dialog" aria-label="Task">
-      <div className="toolview-bar">
-        <span className="toolview-name">{task.state === 'owed' || task.kind === 'owed'
-          ? 'Owed to you by ' + (task.who || 'someone')
-          : mine ? 'Your task' : task.agent_name}</span>
-        <button type="button" className="toolview-x" aria-label="Close" onClick={onClose}>×</button>
-      </div>
+      {bar}
       <div className="toolview-body bd-page">
         <h2 className="bd-page-title">{task.title}</h2>
         {task.due ? <p className="bd-page-line">Due {due(task.due)}</p> : null}
         {task.created ? <p className="bd-page-line">Added {entered(task.created)}</p> : null}
         {mine && task.by && task.by !== ME ? <p className="bd-page-line">Found by {task.by_name}</p> : null}
-        {task.source ? <p className="bd-page-line">From {task.source}</p> : null}
-        {task.deliverable ? <p className="bd-page-line">You get: {task.deliverable}</p> : null}
-        {plan.length ? (
-          <ol className="tk-steps">{plan.map(function (p, i) { return <li key={i}>{p}</li> })}</ol>
-        ) : null}
-        {task.result ? (
-          <>
-            <p className="toolview-head">Result</p>
-            <p className="bd-page-result">{task.result}</p>
-          </>
-        ) : null}
-        {task.result_file ? (
-          <OpenFile agent={task.agent} name={task.result_file} />
-        ) : null}
+        {extra}
         <div className="bd-page-acts">
           {task.state === 'done' ? (
             <>
@@ -323,14 +385,28 @@ function lateBy(t, now) {
   return Math.floor(s / DAY) + 'd'
 }
 
-function Row({ t, now, onTick, onDrop, onOpen, onHold, leaving }) {
-  const press = useHold(function () { onOpen(t) }, onHold ? function () { onHold(t) } : null)
+/* How a task reminds him, as a small mark beside its agent's name (   "a little clock button for alarm, a little bell button for notification, a silent something for
+   silence. You know, just to see what's what"). The same rule as the task's own pills. */
+function modeOf(t) {
+  return t.reminder_mode || t.reminder_kind || (t.alarms_off ? 'note'
+    : /notify_owner|quiet task|\bno alarms?\b|\bnever (?:an? )?alarm|\bnot an? alarm/i.test(t.brief || '') ? 'note' : /\b(?:set_)?alarms?\b/i.test(t.brief || '') ? 'ring' : 'note')
+}
+
+const MODE_NAME = { ring: 'Alarm', note: 'Notify', off: 'Silent' }
+const MODE_ICON = {
+  ring: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="13" r="8" /><path d="M12 9v4l2 2M5 3 2 6M19 3l3 3" /></svg>,
+  note: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" /><path d="M10 21h4" /></svg>,
+  off: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 9-5M18 11c.3 4 3 6 3 6H8M10 21h4M3 3l18 18" /></svg>,
+}
+
+function Row({ t, now, onTick, onDrop, onOpen, onHold, leaving, open, replied }) {
+  const press = useHold(function (node) { onOpen(t, node) }, onHold ? function () { onHold(t) } : null)
   const owed = t.state === 'owed'
   const late = t.due && t.due < now
   const who = owed ? (t.who || 'Someone') + ' owes you' : (t.by && t.by !== ME ? t.by_name : '')
   return (
     <Swipe onDone={function () { onTick(t) }} onDrop={function () { onDrop(t) }}>
-      <div className={'yl-row' + (leaving ? ' yl-leaving' : '')}>
+      <div className={'yl-row' + (leaving ? ' yl-leaving' : '') + (open ? ' yl-open' : '')}>
         {owed ? (
           <button type="button" className="yl-face" aria-label={'Got ' + t.title}
             style={{ background: faceColour(t.who || '?') }}
@@ -340,8 +416,13 @@ function Row({ t, now, onTick, onDrop, onOpen, onHold, leaving }) {
             onClick={function () { onTick(t) }}></button>
         )}
         <button type="button" className="yl-words" {...press}>
-          <span className="yl-title">{t.title}</span>
-          {who ? <span className="yl-who">{who}</span> : null}
+          <span className="yl-title">{replied ? <span className="yl-replied" aria-label="Replied" /> : null}{t.title}</span>
+          {who || !owed ? (
+            <span className="yl-who">
+              {who}
+              {owed ? null : <span className={'yl-mode yl-mode-' + modeOf(t) + (who ? '' : ' alone')} title={MODE_NAME[modeOf(t)]} aria-label={MODE_NAME[modeOf(t)]}>{MODE_ICON[modeOf(t)]}</span>}
+            </span>
+          ) : null}
         </button>
         {t.due ? <span className={'yl-time' + (late ? ' late' : '')}>{late ? lateBy(t.due, now)
           : t.due >= startOfDay(now) + 7 * DAY ? new Date(t.due * 1000).toLocaleDateString([], { day: 'numeric', month: 'short' })
@@ -351,11 +432,47 @@ function Row({ t, now, onTick, onDrop, onOpen, onHold, leaving }) {
   )
 }
 
-function YourList({ items, onTick, onDrop, onOpen, onHold, onAdd }) {
+function YourList({ items, onTick, onDrop, onOpen, onHold, onAdd, openId, filtered }) {
+  // A filter that hides rows says so, rather than claiming the day is empty (designer, 21 Nov 2026).
+  const none = filtered ? 'Nothing from the agents you picked.' : null
   const [tab, setTab] = useState('today')
   const [adding, setAdding] = useState('')
   const [gone, setGone] = useState({})
+  const [replied, setReplied] = useState([])
+  const replyRead = useRef(null)
   const now = Date.now() / 1000
+
+  // A mint dot marks a task whose agent answered his message about it, until he opens the task.
+  useEffect(function () {
+    function load() {
+      const changes = new Map()
+      replyRead.current = changes
+      cc.tasksReplied().then(function (d) {
+        if (replyRead.current !== changes) { return }
+        replyRead.current = null
+        const ids = new Set(d.ids || [])
+        for (const [id, unseen] of changes) {
+          if (unseen) { ids.add(id) } else { ids.delete(id) }
+        }
+        setReplied([...ids])
+      }, function () {
+        if (replyRead.current === changes) { replyRead.current = null }
+      })
+    }
+    load()
+    const off = onReplied(function (id) {
+      if (!id) { load(); return }
+      replyRead.current?.set(id, true)
+      setReplied(function (r) { return r.includes(id) ? r : r.concat([id]) })
+    })
+    return function () { replyRead.current = null; off() }
+  }, [])
+  useEffect(function () {
+    if (!openId || !replied.includes(openId)) { return }
+    replyRead.current?.set(openId, false)
+    setReplied(function (r) { return r.filter(function (x) { return x !== openId }) })
+    cc.taskSeen(openId).catch(function () {})
+  }, [openId, replied])
   const today0 = startOfDay(now)
   const tomorrow0 = today0 + DAY
   const live = items.filter(function (t) { return !gone[t.id] || gone[t.id] === 'leaving' })
@@ -372,7 +489,8 @@ function YourList({ items, onTick, onDrop, onOpen, onHold, onAdd }) {
   }
   function row(t) {
     return <Row key={t.id} t={t} now={now} onTick={tick} onDrop={onDrop} onOpen={onOpen}
-      onHold={t.state === 'owed' ? null : onHold} leaving={gone[t.id] === 'leaving'} />
+      onHold={t.state === 'owed' ? null : onHold} leaving={gone[t.id] === 'leaving'} open={t.id === openId}
+      replied={replied.includes(t.id)} />
   }
 
   // Not today: the next six days by name, then Later and No date, which fold.
@@ -426,7 +544,7 @@ function YourList({ items, onTick, onDrop, onOpen, onHold, onAdd }) {
           <div className="yl-card">
             <div className="yl-card-h"><span>Today</span>{todays.length ? <span>{todays.length}</span> : null}</div>
             {todays.sort(byTime).map(row)}
-            {!todays.length && !late.length ? <p className="yl-none">Nothing for today.</p> : null}
+            {!todays.length && !late.length ? <p className="yl-none">{none || 'Nothing for today.'}</p> : null}
             <form className="yl-row yl-add" onSubmit={add}>
               <span className="yl-check yl-dash"></span>
               <input className="yl-input" value={adding} placeholder="Add a task" aria-label="Add a task of yours"
@@ -444,7 +562,7 @@ function YourList({ items, onTick, onDrop, onOpen, onHold, onAdd }) {
               </div>
             )
           })}
-          {/* Later and No date stay open, like the days (from user feedback: "keep it expanded"). */}
+          {/* Later and No date stay open, like the days . */}
           {[['far', 'Later', far], ['undated', 'No date', undated]].map(function (f) {
             if (!f[2].length) { return null }
             return (
@@ -454,25 +572,86 @@ function YourList({ items, onTick, onDrop, onOpen, onHold, onAdd }) {
               </div>
             )
           })}
-          {!later.length ? <p className="yl-none yl-none-out">Nothing after today.</p> : null}
+          {!later.length ? <p className="yl-none yl-none-out">{none || 'Nothing after today.'}</p> : null}
         </>
       )}
     </div>
   )
 }
 
-export default function Board({ view, onScreen }) {
+export default function Board({ view, onScreen, part, keep, filtered, widget }) {
+  const kept = keep || function () { return true }
   const store = useTasks()
   const fleet = useFleet()
   const [picking, setPicking] = useState(null)
   const [said, setSaid] = useState('')
-  const [page, setPage] = useState(null)
+  const [pickedPage, setPage] = useState(null)
+  const board = useRef(null)
+  const anchor = useRef(null)
   const [toast, setToast] = useState(null)
   const [dropping, setDropping] = useState(null)
   const [naming, setNaming] = useState(null)
 
   const agents = fleet.agents.filter(function (a) { return showsIn(a, view) })
   const byId = new Map(fleet.agents.map(function (a) { return [a.id, a] }))
+  const page = pickedPage && (store.list.find(function (task) { return task.id === pickedPage.id }) || pickedPage)
+
+  const openedWidget = useRef(null)
+  useEffect(function () {
+    if (widget?.page !== 'todo' || openedWidget.current === widget) { return }
+    const task = store.list.find(function (item) { return item.id === widget.id })
+    if (task) { openedWidget.current = widget; setPage(task) }
+  }, [widget, store.list])
+
+  function openPage(task, node) {
+    const main = board.current?.closest('main.task-card-split')
+    if (main && window.matchMedia('(min-width: 900px)').matches &&
+        task.agent === ME && task.state !== 'owed' && task.kind !== 'owed') {
+      anchor.current = { main, node, top: node.getBoundingClientRect().top, scrollY: window.scrollY }
+    }
+    setPage(task)
+  }
+
+  function closePage() {
+    const saved = anchor.current
+    if (saved) {
+      saved.scrolled = Math.abs(saved.main.scrollTop - saved.splitY) > 1
+      if (saved.node.isConnected) { saved.top = saved.node.getBoundingClientRect().top }
+    }
+    setPage(null)
+  }
+
+  useLayoutEffect(function () {
+    const saved = anchor.current
+    if (!saved) { return undefined }
+    const shift = saved.node.isConnected ? saved.node.getBoundingClientRect().top - saved.top : 0
+    if (page && saved.main.querySelector('.toolview.bd-pg')) {
+      saved.main.scrollTop += shift
+      saved.splitY = saved.main.scrollTop
+      return undefined
+    }
+    const top = saved.scrolled && saved.node.isConnected ? window.scrollY + shift : saved.scrollY
+    const route = window.location.href
+    function restore() {
+      if (board.current?.isConnected && window.location.href === route) {
+        window.scrollTo({ top, behavior: 'instant' })
+      }
+    }
+    restore()
+    anchor.current = null
+    // The close button pops the card's history entry after this render. The browser can restore
+    // that entry's old document scroll, so put the row back once the pop has landed.
+    let frame = 0
+    function afterBack() { frame = window.requestAnimationFrame(restore) }
+    window.addEventListener('popstate', afterBack, { once: true })
+    const timer = window.setTimeout(function () { window.removeEventListener('popstate', afterBack) }, 800)
+    return function () {
+      window.clearTimeout(timer)
+      window.cancelAnimationFrame(frame)
+      window.removeEventListener('popstate', afterBack)
+    }
+  }, [page?.id])
+
   const shown = store.list.filter(function (t) {
     if (t.agent === ME) { return true }
     const a = byId.get(t.agent)
@@ -480,9 +659,9 @@ export default function Board({ view, onScreen }) {
   })
   // His own tasks and what people owe him: one list, split by the clock in YourList.
   const mine = shown.filter(function (t) {
-    return t.agent === ME && (t.state === 'mine' || t.state === 'owed')
+    return t.agent === ME && (t.state === 'mine' || t.state === 'owed') && kept(t.owner || HOME)
   })
-  const theirs = shown.filter(function (t) { return t.agent !== ME && (t.state === 'yes' || t.state === 'done') })
+  const theirs = shown.filter(function (t) { return t.agent !== ME && (t.state === 'yes' || t.state === 'done') && kept(t.agent) })
   const holders = []
   for (const t of theirs) { if (!holders.includes(t.agent)) { holders.push(t.agent) } }
 
@@ -517,19 +696,19 @@ export default function Board({ view, onScreen }) {
   function add(title, clear) { setNaming({ title, clear }) }
 
   return (
-    <section className="section bd" aria-label="Your list">
+    <section className="section bd" aria-label="Your list" ref={board}>
       {said ? <p className="note" role="status">{said}</p> : null}
 
-      <YourList items={mine} onTick={swipeTick} onDrop={swipeDrop} onOpen={setPage}
-        onHold={setPicking} onAdd={add} />
+      {part !== 'agents' ? <YourList filtered={filtered} items={mine} onTick={swipeTick} onDrop={swipeDrop} onOpen={openPage}
+        onHold={setPicking} onAdd={add} openId={page && page.id} /> : null}
 
-      {holders.length ? (
+      {part !== 'mine' && holders.length ? (
         <div className="section-head yl-agents-h">
           <h3 id="bd-h">Agents at work</h3>
         </div>
       ) : null}
 
-      {holders.map(function (agent) {
+      {(part === 'mine' ? [] : holders).map(function (agent) {
         const a = byId.get(agent) || { id: agent, name: agent }
         const doing = theirs.filter(function (t) { return t.agent === agent && t.state === 'yes' })
         const done = theirs.filter(function (t) { return t.agent === agent && t.state === 'done' })
@@ -567,22 +746,22 @@ export default function Board({ view, onScreen }) {
       })}
 
       <Page task={page}
-        onClose={function () { setPage(null) }}
-        onYes={function () { const t = page; setPage(null); run(function () { return cc.taskClose(t.id) }) }}
-        onNo={function () { const t = page; setPage(null); open(t, t.agent, true) }}
+        onClose={closePage}
+        onYes={function () { const t = page; closePage(); run(function () { return cc.taskClose(t.id) }) }}
+        onNo={function () { const t = page; closePage(); open(t, t.agent, true) }}
         onTick={function () {
           const t = page
-          setPage(null)
+          closePage()
           run(async function () { await cc.taskTick(t.id) })
         }}
         onBack={function () {
           const t = page
-          setPage(null)
+          closePage()
           run(async function () { await cc.taskReopen(t.id) })
         }}
         onPrompt={function () {
           const t = page
-          setPage(null)
+          closePage()
           const finished = t.state === 'closed' || t.state === 'ticked'
           const to = t.agent !== ME ? t.agent : (t.owner || HOME)
           open(t, to, finished)

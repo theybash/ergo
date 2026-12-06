@@ -1,0 +1,11 @@
+.cf-focus-settings { margin-top: 10px; }
+.cf-focus-settings summary { color: var(--text); cursor: pointer; font-size: 14px; }
+.cf-focus-settings[open] summary { margin-bottom: 16px; }
+.cf-focus-settings fieldset { min-width: 0; margin: 0 0 16px; padding: 0; border: 0; }
+.cf-focus-settings legend { color: var(--text-dim); font-size: 13px; }
+.cf-focus-looks, .cf-focus-office { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; }
+.cf-focus-looks, .cf-focus-apps { margin-top: 8px; }
+.cf-focus-apps { display: grid; grid-template-columns: repeat(auto-fill, minmax(134px, 1fr)); gap: 2px 12px; max-height: 206px; overflow-y: auto; }
+.cf-focus-settings label { min-height: 32px; display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.cf-focus-settings input { accent-color: var(--accent); }
+.cf-focus-office span { color: var(--text-dim); font-size: 13px; }

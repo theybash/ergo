@@ -92,10 +92,13 @@ class SendingHeld(Case):
         from commandcenter import broker, server
         self.agent("box")
         self.sent, self.outcome = [], "sent"
-        real = broker.send
-        broker.send = lambda agent, text, wake=False: (self.sent.append((agent, text, wake))
-                                                      or self.outcome)
-        self.addCleanup(setattr, broker, "send", real)
+        def say(text):
+            self.sent.append(text)
+            return self.outcome
+        broker._modes["box"] = "chat"
+        real = broker.start_chat
+        broker.start_chat = lambda agent: type("Chat", (), {"say": staticmethod(say)})()
+        self.addCleanup(setattr, broker, "start_chat", real)
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         httpd.daemon_threads = True
         threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02},
@@ -109,7 +112,7 @@ class SendingHeld(Case):
         import json
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         conn.request("POST", "/api/agents/box/sendheld", json.dumps(body),
-                     {"Content-Type": "application/json", "X-Forwarded-For": "100.64.0.2"})
+                     {"Content-Type": "application/json", "X-Forwarded-For": "fd7a:115c:a1e0::2"})
         resp = conn.getresponse()
         try:
             return resp.status, json.loads(resp.read() or b"null")
@@ -122,7 +125,7 @@ class SendingHeld(Case):
         status, got = self.post({"id": mid})
         self.assertEqual(status, 200)
         self.assertTrue(got["ok"])
-        self.assertEqual(self.sent, [("box", "Tell me more", True)])
+        self.assertEqual(self.sent, ["Tell me more"])
         self.assertEqual(mailbox.waiting("box"), 0)
 
     def test_a_failed_send_puts_it_back(self):

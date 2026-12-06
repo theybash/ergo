@@ -10,12 +10,13 @@ from pathlib import Path
 import threading
 import time
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 from commandcenter import config, registry, server, whatsapp
 from tests.harness import Case
 from tests.test_tools import ask as tool_ask, payload as tool_payload
 
-CONSOLE = {"X-Forwarded-For": "100.64.0.2"}
+CONSOLE = {"X-Forwarded-For": "fd7a:115c:a1e0::2"}
 GROUP = "120363000000000001@g.us"
 ASHA = "12025550101@s.whatsapp.net"
 CREDIT = "120363000000000002@g.us"
@@ -36,11 +37,15 @@ class WhatsAppCase(Case):
     def seen(self, rows):
         (self.wa / "chats-seen.json").write_text(json.dumps(rows))
 
-    def said(self, chat, text, ago=60, who="Ravi"):
-        line = {"id": f"x{time.time_ns()}", "at": int(time.time() - ago), "chat": chat,
+    def said(self, chat, text, ago=0, who="Lee"):
+        line = {"id": f"x{time.time_ns()}", "at": time.time() - ago, "chat": chat,
                 "from": who, "text": text}
         with open(self.wa / "messages" / f"{whatsapp.safe_id(chat)}.jsonl", "a") as f:
             f.write(json.dumps(line) + "\n")
+
+    def followed_before(self, chat, agent, seconds):
+        with patch.object(whatsapp.time, "time", return_value=time.time() - seconds):
+            whatsapp.route({"id": chat, "agent": agent})
 
 
 class Routing(WhatsAppCase):
@@ -48,9 +53,23 @@ class Routing(WhatsAppCase):
         whatsapp.route({"id": ASHA, "agent": self.pa["id"]})
         whatsapp.route({"id": GROUP, "agent": self.acme["id"]})
         allow = json.loads((self.wa / "chats.json").read_text())
+        self.assertGreater(allow[ASHA].pop("followed_at"), 0)
         self.assertEqual(allow[ASHA], {"name": "Asha", "agent": self.pa["id"],
                                        "side": "personal"})
         self.assertEqual(allow[GROUP]["agent"], self.acme["id"])
+
+    def test_the_follow_cutoff_survives_repeat_follows_and_hides_delayed_old_content(self):
+        self.said(ASHA, "old replay", ago=60)
+        whatsapp.follow(self.pa["id"], ASHA)
+        initial = whatsapp.allowlist()[ASHA]["followed_at"]
+        self.said(ASHA, "new reply")
+        whatsapp.follow(self.pa["id"], ASHA)
+
+        self.assertEqual(whatsapp.allowlist()[ASHA]["followed_at"], initial)
+        self.assertEqual(whatsapp.list_chats(self.pa["id"])["chats"][0]["new"], 1)
+        messages = whatsapp.read(self.pa["id"])["messages"]
+        self.assertEqual(len(messages), 1)
+        self.assertIn("new reply", messages[0])
 
     def test_an_agent_follows_a_chat_itself_but_never_takes_another_agents(self):
         self.assertEqual(whatsapp.find("ash")["chats"][0]["id"], ASHA)
@@ -64,6 +83,37 @@ class Routing(WhatsAppCase):
         self.assertEqual(got["id"], "12025550100@s.whatsapp.net")
         whatsapp.follow(self.pa["id"], ASHA, on=False)
         self.assertNotIn(ASHA, whatsapp.allowlist())
+
+    def test_console_route_cannot_slot_between_follow_check_and_write(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+
+        checked, resume, started = threading.Event(), threading.Event(), threading.Event()
+        route = whatsapp.route
+
+        def wait_before_write(body):
+            checked.set()
+            resume.wait(2)
+            return route(body)
+
+        def console_route():
+            started.set()
+            return route({"id": ASHA, "agent": self.acme["id"]})
+
+        with patch.object(whatsapp, "route", side_effect=wait_before_write):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                agent = pool.submit(whatsapp.follow, self.pa["id"], ASHA)
+                try:
+                    self.assertTrue(checked.wait(1))
+                    console = pool.submit(console_route)
+                    self.assertTrue(started.wait(1))
+                    with self.assertRaises(TimeoutError):
+                        console.result(0.1)
+                finally:
+                    resume.set()
+                self.assertTrue(agent.result(2)["following"])
+                console.result(2)
+        self.assertEqual(whatsapp.allowlist()[ASHA]["agent"], self.acme["id"])
 
     def test_an_agent_that_does_not_exist_is_refused(self):
         with self.assertRaises(ValueError):
@@ -94,13 +144,23 @@ class Routing(WhatsAppCase):
 
 
 class Reading(WhatsAppCase):
+    def test_reassigning_a_routed_chat_keeps_the_house_history(self):
+        whatsapp.route({"id": GROUP, "agent": self.acme["id"]})
+        self.said(GROUP, "Previous message")
+        whatsapp.route({"id": GROUP, "agent": self.pa["id"]})
+        self.said(GROUP, "Next message", ago=-2)
+        rows = whatsapp.read(self.pa["id"])["messages"]
+        self.assertEqual(len(rows), 2)
+        self.assertIn("Previous message", rows[0])
+        self.assertIn("Next message", rows[1])
+
     def test_an_agent_with_no_chats_is_told_so(self):
         got = whatsapp.read(self.pa["id"])
         self.assertEqual(got["messages"], [])
         self.assertIn("not routed", got["note"])
 
     def test_old_messages_are_outside_the_window_and_the_newest_come_last(self):
-        whatsapp.route({"id": GROUP, "agent": self.acme["id"]})
+        self.followed_before(GROUP, self.acme["id"], 3 * 86400)
         self.said(GROUP, "two days ago", ago=48 * 3600)
         self.said(GROUP, "second", ago=60)
         self.said(GROUP, "first", ago=120)
@@ -108,7 +168,7 @@ class Reading(WhatsAppCase):
         self.assertEqual([m.rsplit(": ", 1)[1] for m in got["messages"]], ["first", "second"])
 
     def test_a_long_day_is_capped_to_the_newest_lines(self):
-        whatsapp.route({"id": GROUP, "agent": self.acme["id"]})
+        self.followed_before(GROUP, self.acme["id"], 7200)
         for i in range(whatsapp.MAX_LINES + 5):
             self.said(GROUP, f"m{i}", ago=3600 - i)
         got = whatsapp.read(self.acme["id"])
@@ -152,7 +212,7 @@ class Reading(WhatsAppCase):
                    {"id": CREDIT, "name": "Private credit", "kind": "group", "last_at": 50},
                    {"id": ASHA, "name": "Asha", "kind": "dm", "last_at": 200}])
         whatsapp.route({"id": GROUP, "agent": self.acme["id"]})
-        whatsapp.route({"id": CREDIT, "agent": self.acme["id"]})
+        self.followed_before(CREDIT, self.acme["id"], 3 * 86400)
         self.said(CREDIT, "term sheet in", ago=48 * 3600)
         self.said(GROUP, "deck by friday")
         self.said(GROUP, "and the LP list")
@@ -189,7 +249,38 @@ class Reading(WhatsAppCase):
         self.assertTrue(any("[Northwind (person)]" in m and "ticket" in m for m in one["messages"]))
         both = whatsapp.read(self.acme["id"], chats="Northwind")
         self.assertEqual(len(both["messages"]), 2)
+        with self.assertRaisesRegex(ValueError, "chat ID"):
+            whatsapp.draft(self.acme["id"], "Northwind", "Ambiguous")
+        person = whatsapp.draft(self.acme["id"], "Northwind (person)", "Reply for one")
+        self.assertEqual(person["chat"], PERSON)
 
+
+
+class Drafts(WhatsAppCase):
+    def test_a_linked_outbox_cannot_supply_a_whatsapp_draft_attachment(self):
+        from commandcenter import files
+
+        whatsapp.route({"id": ASHA, "agent": self.pa["id"]})
+        box = files.outbox(self.pa)
+        box.mkdir(parents=True)
+        (box / "note.txt").write_text("A note")
+        item = whatsapp.draft(self.pa["id"], ASHA, "", file="note.txt")
+        self.assertEqual(item["file"], "note.txt")
+        other = self.dir / "other-outbox"
+        box.rename(other)
+        box.symlink_to(other, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "your outbox"):
+            whatsapp.draft(self.pa["id"], ASHA, "", file="note.txt")
+
+    def test_two_drafts_in_the_same_millisecond_keep_distinct_ids(self):
+        from unittest.mock import patch
+
+        whatsapp.route({"id": ASHA, "agent": self.pa["id"]})
+        with patch.object(whatsapp.time, "time", return_value=1234):
+            first = whatsapp.draft(self.pa["id"], ASHA, "First")
+            second = whatsapp.draft(self.pa["id"], ASHA, "Second")
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual([d["text"] for d in whatsapp.drafts()["drafts"]], ["First", "Second"])
 
 
 class Photos(WhatsAppCase):
@@ -197,7 +288,7 @@ class Photos(WhatsAppCase):
         media = self.wa / "media"
         media.mkdir(exist_ok=True)
         (media / name).write_bytes(b"\xff\xd8 a photo")
-        line = {"id": "ph1", "at": int(time.time() - 60), "chat": chat, "from": "Asha",
+        line = {"id": "ph1", "at": time.time(), "chat": chat, "from": "Asha",
                 "text": "[photo] the fan", "media": str(media / name)}
         with open(self.wa / "messages" / f"{whatsapp.safe_id(chat)}.jsonl", "a") as f:
             f.write(json.dumps(line) + "\n")
@@ -212,16 +303,41 @@ class Photos(WhatsAppCase):
         with open(path, "rb") as fh:
             self.assertEqual(fh.read(), b"\xff\xd8 a photo")
 
+    def test_an_inbox_link_cannot_redirect_a_whatsapp_photo(self):
+        from commandcenter import files
+
+        whatsapp.route({"id": ASHA, "agent": self.pa["id"]})
+        self.photo(ASHA)
+        outside = self.dir / "outside"
+        outside.mkdir()
+        photos = files.inbox(self.pa) / "whatsapp"
+        photos.parent.mkdir(parents=True)
+        photos.symlink_to(outside, target_is_directory=True)
+        self.assertNotIn("(photo:", whatsapp.read(self.pa["id"])["messages"][0])
+        self.assertFalse((outside / "p.jpg").exists())
+        photos.unlink()
+        photos.mkdir()
+        outside_file = outside / "p.jpg"
+        outside_file.write_bytes(b"Other file")
+        (photos / "p.jpg").symlink_to(outside_file)
+        self.assertNotIn("(photo:", whatsapp.read(self.pa["id"])["messages"][0])
+        self.assertEqual(outside_file.read_bytes(), b"Other file")
+
     def test_a_file_someone_sent_is_named_a_file(self):
         whatsapp.route({"id": ASHA, "agent": self.pa["id"]})
         self.photo(ASHA, name="q.pdf")
         self.assertIn("(file: ", whatsapp.read(self.pa["id"])["messages"][0])
 
+    def test_a_voice_note_is_named_audio(self):
+        whatsapp.route({"id": ASHA, "agent": self.pa["id"]})
+        self.photo(ASHA, name="v.ogg")
+        self.assertIn("(audio: ", whatsapp.read(self.pa["id"])["messages"][0])
+
     def test_a_line_pointing_outside_the_media_folder_gives_nothing(self):
         whatsapp.route({"id": ASHA, "agent": self.pa["id"]})
         secret = self.dir / "secret.txt"
         secret.write_text("no")
-        line = {"id": "ph2", "at": int(time.time() - 60), "chat": ASHA, "from": "x",
+        line = {"id": "ph2", "at": time.time(), "chat": ASHA, "from": "x",
                 "text": "[photo]", "media": str(secret)}
         with open(self.wa / "messages" / f"{whatsapp.safe_id(ASHA)}.jsonl", "a") as f:
             f.write(json.dumps(line) + "\n")
@@ -283,6 +399,22 @@ class Sending(WhatsAppCase):
         self.assertEqual(whatsapp.drafts()["drafts"], [])
 
 
+    def test_a_draft_whose_send_timed_out_goes_again_only_on_confirm(self):
+        item = whatsapp.draft(self.pa["id"], ASHA, "8 works")
+        whatsapp.save_settings({"sending": True})
+        whatsapp.post_bridge = lambda path, body, timeout=30.0: (
+            self.posted.append((path, body)), (_ for _ in ()).throw(
+                whatsapp.MaybeSent("timed out")))[1]
+        with self.assertRaises(whatsapp.MaybeSent):
+            whatsapp.send_draft(item["id"])
+        with self.assertRaises(ValueError):
+            whatsapp.send_draft(item["id"])
+        self.assertEqual(len(self.posted), 1)
+        whatsapp.post_bridge = lambda path, body, timeout=30.0: (
+            self.posted.append((path, body)) or {"ok": True, "id": "M2"})
+        whatsapp.send_draft(item["id"], confirm=True)
+        self.assertEqual((len(self.posted), whatsapp.drafts()["drafts"]), (2, []))
+
     def test_a_draft_with_a_file_from_the_outbox_sends_the_file(self):
         from commandcenter import files
         box = files.outbox(self.pa)
@@ -324,6 +456,20 @@ class Routes(WhatsAppCase):
         code, _ = self.hit("POST", "/api/whatsapp/chats", {"id": ASHA, "agent": self.pa["id"]})
         self.assertEqual(code, 403)
         self.assertEqual(whatsapp.allowlist(), {})
+
+    def test_agent_only_routes_reject_console_connections(self):
+        agent = self.pa["id"]
+        requests = (
+            ("GET", f"/api/whatsapp/list?agent={agent}", None),
+            ("POST", "/api/mail/mine", {"agent": agent}),
+            ("POST", "/api/outside/reply", {"from": agent}),
+            ("POST", "/api/agents/register", {}),
+            ("POST", "/api/qa", {"agent": agent}),
+            ("POST", f"/api/agents/{agent}/report", {}),
+        )
+        for method, path, body in requests:
+            with self.subTest(path=path):
+                self.assertEqual(self.hit(method, path, body, CONSOLE)[0], 403)
 
     def test_the_console_routes_and_the_agent_reads_through_its_tool(self):
         code, got = self.hit("POST", "/api/whatsapp/chats",
@@ -368,6 +514,52 @@ class Routes(WhatsAppCase):
         code, got = self.hit("GET", "/api/whatsapp/chats", headers=CONSOLE)
         self.assertEqual((code, len(got["chats"])), (200, 2))
 
+    def test_an_agent_gets_its_chat_list_and_the_console_gets_account_details(self):
+        actor = {"X-Platform-Agent": self.pa["id"]}
+        code, got = self.hit("GET", f"/api/whatsapp/list?agent={self.pa['id']}", headers=actor)
+        self.assertEqual((code, got["side"]), (200, "personal"))
+        for path in ("status", "chats", "drafts"):
+            with self.subTest(path=path):
+                self.assertEqual(self.hit("GET", f"/api/whatsapp/{path}", headers=actor)[0], 403)
+
+    def test_account_tools_keep_working_on_the_agents_own_side(self):
+        def use(agent, name, /, **args):
+            return tool_payload(tool_ask(name, args, agent=agent["id"], api=self.base))
+
+        for agent, name, chat in ((self.pa, "Asha", ASHA),
+                                  (self.acme, "Acme", GROUP)):
+            with self.subTest(agent=agent["id"]):
+                self.assertEqual(use(agent, "whatsapp_find", name=name)["chats"][0]["id"], chat)
+                self.assertTrue(use(agent, "whatsapp_follow", chat=chat)["following"])
+                self.said(chat, f"Message for {name}")
+                self.assertIn(f"Message for {name}", "\n".join(use(agent, "whatsapp_read")["messages"]))
+                self.assertTrue(use(agent, "whatsapp_draft", chat=chat, text="Draft reply")["draft"])
+
+        draft = use(self.pa, "email_draft", to="hr@example.com", subject="Application",
+                    body="Hello.")["draft"]
+        self.assertEqual(use(self.pa, "email_drafts")["drafts"][0]["id"], draft)
+        self.assertEqual(use(self.pa, "email_edit", draft=draft, subject="Edited")["subject"],
+                         "Edited")
+
+    def test_chat_discovery_stays_on_each_side_and_keeps_unassigned_chats(self):
+        self.seen([{"id": GROUP, "name": "Project Work"},
+                   {"id": ASHA, "name": "Project Personal"},
+                   {"id": CREDIT, "name": "Project Unassigned"}])
+        whatsapp.route({"id": GROUP, "agent": self.acme["id"]})
+        whatsapp.route({"id": ASHA, "agent": self.pa["id"]})
+        for agent, allowed in ((self.pa, ASHA), (self.acme, GROUP)):
+            with self.subTest(agent=agent["id"]):
+                got = tool_payload(tool_ask("whatsapp_find", {"name": "project"},
+                                            agent=agent["id"], api=self.base))
+                self.assertEqual({c["id"] for c in got["chats"]}, {GROUP, ASHA, CREDIT})
+        with self.assertRaisesRegex(ValueError, "already follows"):
+            whatsapp.follow(self.pa["id"], GROUP)
+        moved = self.dir / "ergo-work" / self.pa["id"]
+        moved.mkdir(parents=True)
+        registry.update(self.pa["id"], cwd=str(moved))
+        self.assertTrue(whatsapp.follow(self.pa["id"], ASHA)["following"])
+        self.assertFalse(whatsapp.follow(self.pa["id"], ASHA, on=False)["following"])
+
     def test_the_bridge_pokes_and_the_console_hears_the_status_pushed(self):
         heard = []
         real = server.hub.publish
@@ -400,3 +592,31 @@ class Deaf(Case):
         for _ in range(3):
             whatsapp.went_deaf()
         self.assertIn("3 times today", self.sent[-1])
+
+
+class DraftSentOnce(Case):
+    def test_two_taps_on_send_send_the_draft_once(self):
+        """9 Nov 2026: a double tap, or phone and laptop at once, sent one draft twice."""
+        import threading
+        import time
+        from commandcenter import whatsapp
+        whatsapp._write("drafts.json", [{"id": "d1", "chat": "91000@c.us", "text": "On my way",
+                                         "agent": "assistant"}])
+        sent = []
+        real = whatsapp.send
+        whatsapp.send = lambda chat, text, attached=None: (time.sleep(0.2), sent.append(text))[1]
+        self.addCleanup(setattr, whatsapp, "send", real)
+        refused = []
+
+        def tap():
+            try:
+                whatsapp.send_draft("d1")
+            except (ValueError, KeyError) as exc:
+                refused.append(str(exc))
+        taps = [threading.Thread(target=tap) for _ in range(2)]
+        for t in taps:
+            t.start()
+        for t in taps:
+            t.join(2)
+        self.assertEqual(sent, ["On my way"])
+        self.assertEqual(len(refused), 1)

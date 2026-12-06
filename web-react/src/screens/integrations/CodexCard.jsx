@@ -22,10 +22,22 @@ export default function CodexCard({ item }) {
   useEffect(function () {
     if (!pending) { return undefined }
     const es = new EventSource(eventsUrl() + '?topics=codex')
-    es.addEventListener('codex', function (ev) {
-      try { setSt(JSON.parse(ev.data)) } catch (e) { /* a broken frame changes nothing */ }
+    let live = true
+    let revision = 0
+    es.addEventListener('open', function () {
+      const at = ++revision
+      codexLogin().then(function (s) {
+        if (live && at === revision) { setSt(s) }
+      }, function () {})
     })
-    return function () { es.close() }
+    es.addEventListener('codex', function (ev) {
+      try {
+        const status = JSON.parse(ev.data)
+        revision += 1
+        setSt(status)
+      } catch { /* a broken frame changes nothing */ }
+    })
+    return function () { live = false; es.close() }
   }, [!!pending])
 
   function start() {

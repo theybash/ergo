@@ -9,24 +9,30 @@
 
 import { Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import TopBar from './shell/TopBar'
-import TabBar from './shell/TabBar'
+import useOpenQa from './data/qaOpen'
 import Voice from './shell/Voice'
+import Fleet from './screens/fleet'
+import TabBar from './shell/TabBar'
 import { pushVoiceEntry, dropVoiceEntry } from './shell/voiceHistory'
 import { HOME, go, onRoute, popped, screenInUrl } from './shell/nav'
-import { onApp, tellApp } from './shell/native'
+import { focus as getFocusRules } from './data/api'
+import { inApp, onApp, tellApp } from './shell/native'
 import useInbox from './data/useInbox'
 import { pinCall } from './data/taskPin'
 import { VIEWS } from './shell/views'
 /* The Fleet screen owns the count. src/shell/needsFallback.js is the stand in, if this file
    ever goes missing again. */
 import { subscribe, getPending } from './screens/fleet/needsStore'
-import Chat from './screens/chat'
 import lazyFile from './shell/lazyFile'
 import { callAsked } from './shell/awayReload'
+import { prepareRing } from './shell/voiceSession'
 
-/* Chat and the shell come in the first file. Every other screen is its own file, fetched the
-   first time it opens, so the phone downloads less over the tailnet before it draws. */
-const Fleet = lazyFile(function () { return import('./screens/fleet') })
+/* Fleet is the first phone view, so it comes with the shell. The call screen does too: Answer
+   must never wait on a file, and a page open since the last build would ask for a file that is
+   gone and reload, which lost the 6 November test call. Every other screen, chat too, is its own
+   file, fetched the first time it opens, so the phone draws sooner. */
+const Chat = lazyFile(() => import('./screens/chat'))
+const QAHost = lazyFile(function () { return import('./screens/feed/QAHost') })
 const Recruit = lazyFile(function () { return import('./screens/recruit') })
 const Insights = lazyFile(function () { return import('./screens/insights') })
 const Memory = lazyFile(function () { return import('./screens/memory') })
@@ -34,6 +40,7 @@ const Integrations = lazyFile(function () { return import('./screens/integration
 const Health = lazyFile(function () { return import('./screens/health') })
 const Config = lazyFile(function () { return import('./screens/config') })
 const Feed = lazyFile(function () { return import('./screens/feed') })
+const FullPage = lazyFile(function () { return import('./screens/page') })
 
 const SCREENS = {
   fleet: Fleet,
@@ -49,13 +56,16 @@ const SCREENS = {
   feed: Feed,
   integrations: Integrations,
   health: Health,
+  /* No tab. One agent page given the whole screen, reached from Open full on that page. The
+     top bar and the tab bar step aside for it, and back returns to the chat. */
+  page: FullPage,
 }
 
 /* The screen the address names. None is HOME, the chat at a desk and the Fleet on a phone. An
    unknown name is the Fleet. */
 function screenOfUrl() {
   const want = screenInUrl()
-  if (SCREENS[want]) return want
+  if (Object.hasOwn(SCREENS, want)) return want
   return want ? 'fleet' : HOME
 }
 
@@ -67,6 +77,12 @@ function firstTheme() {
     // Storage can be off. Dark stands.
   }
   return 'dark'
+}
+
+const TASK_LAYOUT_KEY = 'cc-task-card-split'
+
+function firstTaskLayout() {
+  try { return localStorage.getItem(TASK_LAYOUT_KEY) !== '0' } catch { return true }
 }
 
 /* Work, demo or personal. The old console kept this in the browser and so does this one: the
@@ -87,9 +103,16 @@ export default function App() {
   // The address decides the screen: ?screen=chat opens on the chat, and the hash is left alone,
   // so ?screen=chat#/a/job-search opens that agent's chat. A tab, a back and a link all move the
   // address first, and the screen follows it.
+  const openQa = useOpenQa()
   const [screen, setScreen] = useState(screenOfUrl)
   const [theme, setTheme] = useState(firstTheme)
   const [view, setView] = useState(firstView)
+  const [taskCardSplit, setTaskCardSplit] = useState(firstTaskLayout)
+
+  function changeTaskLayout(on) {
+    setTaskCardSplit(on)
+    try { localStorage.setItem(TASK_LAYOUT_KEY, on ? '1' : '0') } catch { /* storage is off */ }
+  }
 
   const [voice, setVoice] = useState(false)
   /* The call is running but the overlay is off the screen, and a bar under the top bar holds it.
@@ -132,6 +155,26 @@ export default function App() {
     }
   }, [view])
 
+  useEffect(function () {
+    if (!inApp()) { return undefined }
+    let active = true
+    async function syncFocus() {
+      if (document.visibilityState !== 'visible') { return }
+      try {
+        const settings = await getFocusRules()
+        if (active) {
+          tellApp('focusRules', { apps: settings.apps, minutes: settings.minutes, look: settings.look })
+        }
+      } catch { /* The phone keeps the last rules it received. */ }
+    }
+    syncFocus()
+    document.addEventListener('visibilitychange', syncFocus)
+    return function () {
+      active = false
+      document.removeEventListener('visibilitychange', syncFocus)
+    }
+  }, [])
+
   // The pills glide only after the first paint, so nothing slides in on load.
   useEffect(function () {
     const id = window.requestAnimationFrame(function () {
@@ -144,7 +187,8 @@ export default function App() {
      closing, and then the screen follows the address. An address naming no screen is corrected
      in place, not pushed, because it is not a step the owner took. */
   useEffect(function () {
-    if (screenInUrl() && !SCREENS[screenInUrl()]) { go('fleet', undefined, true) }
+    const name = screenInUrl()
+    if (name && !Object.hasOwn(SCREENS, name)) { go('fleet', undefined, true) }
     function onPop() { popped() }
     window.addEventListener('popstate', onPop)
     const off = onRoute(function () { setScreen(screenOfUrl()) })
@@ -156,11 +200,11 @@ export default function App() {
 
   /* One step. `hash` is the chat's agent, #/a/<id>; left out, the hash stays, so coming back to
      the chat lands on the same agent. A tap on the screen already open pushes nothing. */
-  function goTo(name, hash) {
-    if (!SCREENS[name]) { return }
+  const goTo = useCallback(function (name, hash) {
+    if (!Object.hasOwn(SCREENS, name)) { return }
     go(name, hash)
     window.scrollTo(0, 0)
-  }
+  }, [])
 
 
   /* Minimise. The overlay leaves and the call stays. Back has already taken the entry off; the
@@ -228,6 +272,8 @@ export default function App() {
       fromApp.current.openVoice(want === 'keys')
     }
     return onApp(function (msg) {
+      // An agent's ring is up: the call gets ready while it rings (voiceSession.js).
+      if (msg.do === 'ring') { prepareRing(msg.call) }
       if (msg.do === 'voice') {
         // A page about to start over opens the call now, and starts over after it (awayReload.js).
         callAsked()
@@ -274,25 +320,30 @@ export default function App() {
     : screen === 'chat'
       ? { needs: pending, onVoice: openVoice, view: view }
       : screen === 'config'
-        ? { theme: theme, onTheme: setTheme }
+        ? { theme: theme, onTheme: setTheme, view: view, taskCardSplit, onTaskLayout: changeTaskLayout }
         : null
+
+  // Full screen means the page and one slim bar of its own. The shell's bars would take a third
+  // of a phone screen from exactly the thing he opened full screen to read.
+  const bare = screen === 'page'
+  const mainClass = bare ? 'main-bare' : screen === 'insights' && taskCardSplit ? 'task-card-split' : undefined
 
   return (
     <>
-      <TopBar
+      {bare ? null : <TopBar
         screen={screen}
         onScreen={goTo}
         onVoice={openVoice}
-        untold={inbox.summary ? inbox.summary.untold : 0}
+        untold={inbox.untold}
         view={view}
         onView={setView}
-      />
+      />}
 
       {/* The minimised call's bar lands here, under the top bar and above the screen, so it
           pushes the page down rather than covering the composer or the tab bar. */}
       <div className="vc-bar-slot" id="vc-bar-slot"></div>
 
-      <main>
+      <main className={mainClass}>
         {/* While a screen's file comes, the main area stays empty, as it is for a moment
             anyway while a screen asks the daemon for its first data. */}
         <Suspense fallback={null}>
@@ -300,7 +351,9 @@ export default function App() {
         </Suspense>
       </main>
 
-      <TabBar screen={screen} onScreen={goTo} view={view} />
+      {bare ? null : <TabBar screen={screen} onScreen={goTo} view={view} />}
+
+      {openQa ? <Suspense fallback={null}><QAHost open={openQa} /></Suspense> : null}
 
       {voice ? (
         <Voice

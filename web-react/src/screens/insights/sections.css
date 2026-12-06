@@ -1,0 +1,78 @@
+.insight-section { scroll-margin-top: 18px; }
+
+/* To do and Offers: two tabs across the top, the open one with a mint line under it, the
+   same mint as the tab bar. */
+#screen-insights { --tp-tab-height: 48px; --tp-tab-offset: -4px; }
+.tp-switch { display: flex; margin: var(--tp-tab-offset) -16px 6px; border-bottom: 1px solid var(--border); }
+#screen-insights .tp-switch button {
+  flex: 1 1 0; position: relative; min-height: var(--tp-tab-height); padding: 12px 0; border: 0; border-radius: 0;
+  background: none; cursor: pointer; font: 500 15px var(--font-ui); color: var(--text-faint);
+}
+#screen-insights .tp-switch button.on { color: var(--text); font-weight: 600; }
+#screen-insights .tp-switch button.on::after {
+  content: ''; position: absolute; left: 50%; bottom: -1px; width: 56px; height: 3px;
+  transform: translateX(-50%); border-radius: 3px; background: var(--accent);
+}
+.tp-switch i { font-style: normal; font-size: 12px; color: var(--text-faint); margin-left: 5px; vertical-align: super; }
+.tp-empty { color: var(--text-faint); font-size: 14px; margin: 8px 0 24px; }
+#screen-insights .tp-switch button:hover { background: none; color: var(--text); }
+/* The agent filter: an icon at the far right, set apart from the tabs by a thin rule, so it does
+   not read as a fourth tab (designer, 21 Nov 2026). */
+.tp-bar { display: flex; align-items: stretch; margin: var(--tp-tab-offset) -16px 6px; border-bottom: 1px solid var(--border); }
+.tp-bar .tp-switch { flex: 1 1 auto; min-width: 0; margin: 0; border-bottom: 0; }
+#screen-insights .tp-bar > .af-open { flex: none; width: 56px; min-height: var(--tp-tab-height); padding: 0; border: 0; border-left: 1px solid var(--border); border-radius: 0; background: none; color: var(--text-faint); }
+#screen-insights .tp-bar > .af-open:hover { color: var(--text); background: none; }
+#screen-insights .tp-bar > .af-open.on { color: var(--accent); }
+/* The switch already says To do, so his list drops its own title and keeps the date. */
+#screen-insights .yl-head .yl-h { display: none; }
+#screen-insights .yl-head { margin-top: 10px; }
+
+/* Alarms: Clock rows, with controls inside the selected alarm's sheet. */
+.alarm-list { padding: 4px 4px 30px; font-family: var(--font-ui); }
+.alarm-title { font: 400 34px var(--font-display); margin: 14px 0 4px; }
+.alarm-section { font: 500 15px var(--font-ui); color: var(--text); margin: 22px 0 0; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.alarm-row { display: flex; align-items: center; padding: 10px 0 12px; border-bottom: 1px solid var(--border); }
+.alarm-words, #screen-insights .alarm-open { flex: 1; min-width: 0; }
+#screen-insights .alarm-open { display: block; padding: 0; border: 0; border-radius: 0; background: none; text-align: left; font: inherit; color: inherit; }
+.alarm-big { display: block; font: 300 50px/1.05 var(--font-ui); letter-spacing: -1.5px; color: var(--text); }
+.alarm-big small { font-size: 22px; font-weight: 300; letter-spacing: 0; margin-left: 3px; }
+.alarm-label { display: block; font-size: 13px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.alarm-past .alarm-big { color: var(--text-faint); font-size: 38px; }
+.alarm-past .alarm-big small { font-size: 17px; }
+.alarm-past .alarm-label { color: var(--text-faint); }
+#screen-insights .alarm-switch { width: 51px; height: 31px; min-height: 0; padding: 0; border: 0; border-radius: 16px; background: #3a3633; position: relative; flex: none; margin-left: 12px; }
+.alarm-switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 27px; height: 27px; border-radius: 50%; background: #fff; }
+#screen-insights .alarm-switch.on { background: var(--accent); }
+.alarm-switch.on::after { left: 22px; }
+#screen-insights .alarm-again { width: 34px; height: 34px; min-height: 0; padding: 0; border: 0; border-radius: 50%; background: #16302a; color: var(--accent); display: flex; align-items: center; justify-content: center; flex: none; margin-left: 12px; }
+.alarm-status { color: var(--text-faint); margin-left: 12px; flex: none; display: flex; align-items: center; }
+.alarm-earlier > .alarm-title { color: var(--text-faint); margin-top: 28px; }
+.alarm-scrim { position: fixed; inset: 0; bottom: calc(64px + env(safe-area-inset-bottom, 0px)); z-index: 80; display: flex; align-items: flex-end; background: transparent; }
+.alarm-sheet { position: relative; width: 100%; max-height: 90%; overflow-y: auto; background: #1c1a18; border-radius: 22px 22px 0 0; padding: 10px 20px 28px; box-shadow: 0 -1px 0 var(--border); }
+.alarm-grab { width: 36px; height: 5px; border-radius: 3px; background: #3a3633; margin: 0 auto 14px; }
+.alarm-sheet > .alarm-big { font-size: 64px; letter-spacing: -2px; text-align: center; }
+.alarm-sheet > .alarm-big small { font-size: 26px; letter-spacing: 0; }
+.alarm-sheet-label { text-align: center; color: var(--text-dim); font-size: 14px; line-height: 1.35; margin: 8px 0 16px; }
+.alarm-group { background: #24211f; border-radius: 12px; overflow: hidden; }
+#screen-insights .alarm-group button { display: block; width: 100%; padding: 13px 16px; border: 0; border-bottom: 1px solid #302c29; border-radius: 0; background: none; font: 400 15px var(--font-ui); color: var(--text); text-align: left; }
+#screen-insights .alarm-group button:last-child { border: 0; }
+#screen-insights .alarm-group .alarm-change { color: var(--accent); }
+#screen-insights .alarm-close { position: absolute; right: 8px; top: 8px; padding: 4px 10px; min-height: 32px; border: 0; background: none; color: var(--text-faint); font-size: 20px; }
+.alarm-editor { display: grid; gap: 8px; font-size: 14px; }
+.alarm-editor input { width: 100%; box-sizing: border-box; min-width: 0; padding: 12px; background: #24211f; color: var(--text); border: 1px solid var(--border); border-radius: 6px; font: inherit; color-scheme: dark; }
+.alarm-editor > div { display: flex; gap: 24px; }
+#screen-insights .alarm-editor button { padding: 10px 0; background: none; border: 0; color: var(--text); }
+.alarm-error { color: var(--text-dim); font-size: 13px; }
+.alarm-list button:disabled { opacity: .5; }
+@media (min-width: 900px) {
+  .alarm-list { padding: 12px 0 30px; }
+  .alarm-columns { display: grid; grid-template-columns: minmax(0, 520px) minmax(0, 1fr); gap: 56px; }
+  .alarm-earlier > .alarm-title { margin-top: 14px; }
+  .alarm-scrim { bottom: 0; align-items: center; justify-content: center; background: rgb(0 0 0 / .2); }
+  .alarm-sheet { max-width: 440px; border-radius: 22px; }
+}
+
+/* An alarm ringing now: on top, its time in mint. */
+#screen-insights .alarm-ringing { color: var(--accent); }
+#screen-insights .alarm-ring .alarm-big, #screen-insights .alarm-ring .alarm-status { color: var(--accent); }
+#screen-insights .alarm-sheet-state { margin: -4px 0 14px; text-align: center; font-size: 13px; color: var(--text-faint); }

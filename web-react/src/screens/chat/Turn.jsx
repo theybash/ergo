@@ -10,6 +10,8 @@
    phone the dialog in the terminal is unreadable, and this is the only way to see the choices. */
 
 import { memo } from 'react'
+import { spoken } from '../../data/spoken'
+import MicMark from './MicMark'
 import Chip from '../../primitives/Chip'
 import Prose from './Prose'
 import { gist } from './gist'
@@ -17,7 +19,9 @@ import SystemCard from './SystemCard'
 import { read, answered } from './kinds'
 import ShowCard from './ShowCard'
 import Element from './Elements'
-import { isShowCard, isShowResult, picked } from './show'
+import { isShowCard, isShowResult, picked, qaMessage, QA_REPLY_TOOL } from './show'
+import { QABubble, QAReply } from './QABubble'
+import { untag } from './threadRows'
 
 /* The time of day, mono, under a message. The daemon sends ISO 8601 with a Z. */
 function stamp(at) {
@@ -92,6 +96,11 @@ function Turn({ row, agent }) {
     )
   }
 
+  // His side of a Q&A: what the daemon told the agent for him, drawn as his reply.
+  const qam = qaMessage(row)
+  if (qam) { return <QABubble msg={qam} at={stamp(row.at)} /> }
+  if (row.kind === 'tool' && row.tool === QA_REPLY_TOOL && row.inputRaw) { return <QAReply row={row} at={stamp(row.at)} /> }
+
   // A card from the show tool, its own answer, and his pick on a card no longer on screen.
   if (isShowCard(row)) { return <ShowCard row={row} agent={agent} /> }
   if (isShowResult(row)) { return null }
@@ -108,7 +117,7 @@ function Turn({ row, agent }) {
     // fold that would move every line below it.
     return (
       <div className="toolrow ch-tap" data-tool={row.id || undefined} title={row.input || ''}>
-        <Chip verb={row.tool || 'tool'}>{' ' + gist(row.input)}</Chip>
+        <Chip verb={String(row.tool || 'tool').replace(/^mcp__[^_]+(?:_[^_]+)*?__/, '')}>{' ' + gist(row.input)}</Chip>
       </div>
     )
   }
@@ -129,17 +138,19 @@ function Turn({ row, agent }) {
   }
 
   const mine = row.who === 'operator'
+  const voice = spoken(mine ? untag(row.text) : '')
   // A message the daemon or Claude Code wrote in his name. His own words inside it stay his bubble.
-  const parts = mine ? read(row.text) : null
+  const parts = mine ? read(voice.text) : null
   if (parts) {
     return parts.map(function (p, i) {
       if (p.mine !== undefined) {
+        const part = spoken(p.mine)
         // His words, with where they came from above them, and a held message's wait below.
         return (
           <article className="turn you" key={i}>
             {p.source ? <p className="el-source">{p.source}</p> : null}
-            <Prose text={attachments(p.mine)} agent={agent} className="bubble" />
-            <p className="stamp">{p.waited ? 'sent ' + p.waited + ', reached it ' + stamp(row.at) : stamp(row.at)}</p>
+            <Prose text={attachments(part.text)} agent={agent} className="bubble" />
+            <p className="stamp"><MicMark on={voice.dictated || part.dictated} />{p.waited ? 'sent ' + p.waited + ', reached it ' + stamp(row.at) : stamp(row.at)}</p>
           </article>
         )
       }
@@ -161,8 +172,8 @@ function Turn({ row, agent }) {
 
   return (
     <article className={mine ? 'turn you' : 'turn them'}>
-      <Prose text={mine ? attachments(row.text) : row.text} agent={agent} className={mine ? 'bubble' : 'bubble wide'} />
-      <p className="stamp">{stamp(row.at)}</p>
+      <Prose text={mine ? attachments(voice.text) : row.text} agent={agent} className={mine ? 'bubble' : 'bubble wide'} />
+      <p className="stamp"><MicMark on={mine && voice.dictated} />{stamp(row.at)}</p>
     </article>
   )
 }

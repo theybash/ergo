@@ -18,8 +18,9 @@ export default function useBackClose(open, close) {
     openLayer(mark, function () { if (shut.current) { shut.current() } })
     open_.push(mark)
     function key(e) {
-      if (e.key !== 'Escape' || e.defaultPrevented || open_[open_.length - 1] !== mark) { return }
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || open_[open_.length - 1] !== mark) { return }
       e.preventDefault()
+      if (e.repeat) { return }
       if (shut.current) { shut.current() }
     }
     // Capture, so the layer hears Escape before the chat's own handler on window.

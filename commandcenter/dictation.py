@@ -89,6 +89,8 @@ def _gemini_key():
 
 def _post(url, payload, headers):
     """One POST. Replaced in tests. Errors say what went wrong and never carry a key."""
+    from . import voice
+    key = headers.get("x-goog-api-key") or headers.get("Authorization", "").removeprefix("Bearer ")
     req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
                                  headers={"Content-Type": "application/json", **headers})
     try:
@@ -99,9 +101,16 @@ def _post(url, payload, headers):
             said = json.loads(exc.read().decode()).get("error", {}).get("message") or ""
         except Exception:
             said = ""
-        raise RuntimeError(f"The transcription service refused ({exc.code}). {said}".strip()) from None
+        message = f"The transcription service refused ({exc.code}). {said}".strip()
+        raise RuntimeError(voice._safe(message, key)) from None
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"The transcription service could not be reached: {exc.reason}") from None
+        message = f"The transcription service could not be reached: {exc.reason}"
+        raise RuntimeError(voice._safe(message, key)) from None
+    except ValueError:
+        raise RuntimeError("The transcription service reply or API key is invalid.") from None
+    except OSError as exc:
+        message = f"The transcription service connection failed: {exc}"
+        raise RuntimeError(voice._safe(message, key)) from None
 
 
 def _openai():

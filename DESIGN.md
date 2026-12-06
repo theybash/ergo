@@ -68,7 +68,7 @@ Define these once as CSS custom properties. Never hardcode a colour anywhere els
 
 ```css
 --bg:        #0f0e0d;
---surface:   #17151400;  /* transparent, borders do the work */
+--surface:   #171514;    /* near the page, borders do the work */
 --border:    #292524;
 --border-hi: #44403c;
 --text:      #e8e3dc;
@@ -110,14 +110,29 @@ on the dark ground**. It needed no per-mode variant, unlike the `--down` red, wh
 It is applied to the value and its bar together, so the state reads whether you are looking at
 the number or scanning the shapes.
 
-Thresholds belong in one named place, not scattered through rendering:
+Thresholds belong in one named place, not scattered through rendering. That place is `LIMITS` in
+`commandcenter/health.py`, and the daemon sends it to the console:
 
-```js
-const LIMIT = { memAvailGb: 1.5, batteryPct: 20, diskFreePct: 10, pressure: 1.0 };
+```python
+LIMITS = {"mem_avail_gb": 1.5, "battery_pct": 20, "disk_free_pct": 10, "pressure": 1.0}
 ```
 
 **Some things never turn red.** A busy processor is doing its job. Colouring normal load
 teaches the eye to ignore the colour, which costs you the one time it matters.
+
+### Where the React app differs today
+
+The tokens above are the old console's, in `web/app.css` and `web/view.html`, which every agent
+screen uses. Ergo, the React app in `web-react/src/styles/app.css`, has moved on in places:
+
+- Dark is the base palette and the first theme. Light is an override on `[data-theme="light"]`.
+- The switch is on Config, not in the status bar. It sets light or dark only, and it does not
+  follow the operating system.
+- Accent is `#5ad4a8` on dark and `#149a73` on light. `--up` is `#66dbaf` on dark and `#23b98a`
+  on light.
+- `--low` is not defined. `--needs` (`#e25958`) is new.
+- It defines `--shadow`, `--glass` and radii above 8px (`--rm` 10px, `--rb` 18px, and 999px on
+  the nav tabs).
 
 ---
 

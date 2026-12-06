@@ -1,5 +1,4 @@
-/* The messages the owner did not type, each drawn as the thing it is about (from user feedback:
-   "for each of these cards, it should become a different element of ui"). kinds.js reads a
+/* The messages the owner did not type, each drawn as the thing it is about . kinds.js reads a
    message into parts; a part with `el` is drawn here.
 
      feed      his reply to a feed post: the whole post, then his words

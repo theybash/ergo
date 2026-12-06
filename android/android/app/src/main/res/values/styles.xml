@@ -11,4 +11,12 @@
         <item name="colorPrimaryDark">@color/stone</item>
         <item name="colorAccent">@color/mint</item>
     </style>
+    <style name="WidgetSheetTheme" parent="android:style/Theme.Material.Dialog.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimAmount">0.5</item>
+        <item name="android:colorAccent">@color/mint</item>
+        <item name="android:windowMinWidthMajor">100%</item>
+        <item name="android:windowMinWidthMinor">100%</item>
+    </style>
 </resources>

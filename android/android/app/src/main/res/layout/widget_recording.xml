@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_black"
+    android:clipToOutline="true">
+    <ImageView
+        android:id="@+id/agent_field"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:scaleType="fitXY"
+        android:importantForAccessibility="no" />
+    <LinearLayout
+        android:layout_width="97dp"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:layout_marginLeft="16dp"
+        android:layout_marginTop="13dp">
+        <ImageView
+            android:id="@+id/agent_name"
+            android:layout_width="match_parent"
+            android:layout_height="17dp"
+        android:scaleType="fitCenter" />
+        <ImageView
+            android:id="@+id/agent_status"
+            android:layout_width="match_parent"
+            android:layout_height="15dp"
+        android:scaleType="fitCenter" />
+    </LinearLayout>
+    <Chronometer android:id="@+id/rec_clock" android:layout_width="wrap_content" android:layout_height="70dp"
+        android:layout_gravity="top|right" android:layout_marginRight="18dp" android:layout_marginTop="5dp"
+        android:fontFamily="serif" android:textScaleX=".78" android:gravity="center_vertical"
+        android:includeFontPadding="false" android:textSize="64sp" android:textColor="#F3ECDF" />
+    <LinearLayout android:id="@+id/clock_digits" android:importantForAccessibility="noHideDescendants"
+        android:layout_width="wrap_content" android:layout_height="70dp" android:layout_gravity="top|right"
+        android:layout_marginRight="18dp" android:layout_marginTop="5dp"
+        android:gravity="center_vertical" android:orientation="horizontal" android:visibility="gone">
+        <FrameLayout android:layout_width="7dp" android:layout_height="7dp" android:layout_marginRight="10dp" android:background="@drawable/widget_dot" />
+        <ImageView android:id="@+id/digit_0" android:layout_width="wrap_content"
+            android:layout_height="70dp" android:adjustViewBounds="true" android:scaleType="fitCenter" />
+        <ImageView android:id="@+id/digit_1" android:layout_width="wrap_content"
+            android:layout_height="70dp" android:adjustViewBounds="true" android:scaleType="fitCenter" />
+        <ImageView android:id="@+id/digit_2" android:layout_width="wrap_content"
+            android:layout_height="70dp" android:adjustViewBounds="true" android:scaleType="fitCenter" />
+        <ImageView android:id="@+id/digit_3" android:layout_width="wrap_content"
+            android:layout_height="70dp" android:adjustViewBounds="true" android:scaleType="fitCenter" />
+        <ImageView android:id="@+id/digit_4" android:layout_width="wrap_content"
+            android:layout_height="70dp" android:adjustViewBounds="true" android:scaleType="fitCenter" />
+    </LinearLayout>
+    <ImageView
+        android:id="@+id/rec_wave"
+        android:layout_width="match_parent"
+        android:layout_height="39dp"
+        android:scaleType="fitXY"
+        android:importantForAccessibility="no"
+        android:layout_gravity="bottom"
+        android:layout_marginLeft="104dp"
+        android:layout_marginRight="85dp"
+        android:layout_marginBottom="30dp" />
+    <FrameLayout
+        android:id="@+id/rec_stop"
+        android:layout_width="60dp"
+        android:layout_height="60dp"
+        android:layout_gravity="bottom|right"
+        android:layout_marginRight="18dp"
+        android:layout_marginBottom="18dp"
+        android:background="@drawable/widget_stop"
+        android:contentDescription="Stop recording">
+        <FrameLayout
+            android:layout_width="19dp"
+            android:layout_height="19dp"
+            android:layout_gravity="center"
+            android:background="@drawable/widget_square" />
+    </FrameLayout>
+</FrameLayout>

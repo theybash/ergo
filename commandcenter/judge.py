@@ -1,10 +1,12 @@
 """The referee. Jev reads what the owner and the voice said, so the console need not trust the voice.
 
-Two questions, one route (POST /api/voice/judge):
+Three questions, one route (POST /api/voice/judge):
 
     reply   A card is waiting. The owner said a line. Is it a yes to the card exactly as read, a yes
             with a change, a no, or none of those? One Choice.
     claim   The voice said a line. Does it say an action was carried out? One Noul.
+    route   On an agent's call, the owner said a line. Does it need the agent itself, or can the
+            voice answer it from the call? One Noul. A yes sends his words (voiceroute.py).
 
 The voice once said "Sent" after his "yeah" and never called confirm. The daemon log proved it:
 a propose, no confirm, and then "I did, Acme has it". The voice can say anything; the card is
@@ -97,6 +99,40 @@ CLAIM_QUESTION = {
 }
 
 
+ROUTE_QUESTION = {
+    "type": "noul",
+    "instructions": {
+        "situation": "the owner is on a voice call with one of his agents, `agent`. A live voice "
+                     "talks with him. The voice knows only this call and a short briefing. The "
+                     "agent itself has the files, its tools, its work and its whole history. "
+                     "`call_so_far` is the call's latest lines, oldest first. `owner_said` is "
+                     "his newest line, as speech recognition heard it.",
+        "question": "Does `owner_said` need the agent itself, rather than the voice answering "
+                    "from the call so far?",
+    },
+    "criteria": {
+        "true": {
+            "meaning": "A question about the agent's work, files, results, status, or a fact "
+                       "the call so far does not hold; or a request that the agent do, check, "
+                       "change or look up something now.",
+            "examples": ["what did you find in the logs", "how far is the build",
+                         "check if the tests passed", "which flats did you shortlist",
+                         "why did the job fail last night", "look up when her flight lands"],
+        },
+        "false": {
+            "meaning": "Small talk, a greeting, thanks, a goodbye, filler, a yes or a no to what "
+                       "the voice just asked, thinking aloud, a line the call so far already "
+                       "answers, a question about what the voice just said, or a general "
+                       "question anyone could answer without the agent's work, like the time, "
+                       "the date or a word's meaning.",
+            "examples": ["hi", "thanks", "okay", "hmm let me think", "bye", "yes", "no",
+                         "that's all", "what did you just say", "say that again",
+                         "what time is it", "what day is it today"],
+        },
+    },
+}
+
+
 def _line(text):
     return " ".join(str(text or "").split())[:LINE_CHARS]
 
@@ -113,6 +149,17 @@ def claim_payload(line):
     """One Noul. His line is not in it; only hers."""
     return {"state": {"desk_said": _line(line)},
             "model": memory.JEV_MODEL, "questions": {"claim": CLAIM_QUESTION}}
+
+
+def route_payload(agent, line, turns=None):
+    """One Noul. The call's latest lines and his newest one."""
+    so_far = []
+    for row in (turns or [])[-6:]:
+        if isinstance(row, dict) and row.get("who") in ("you", "voice") and _line(row.get("text")):
+            so_far.append(("the owner: " if row["who"] == "you" else "Voice: ") + _line(row.get("text")))
+    return {"state": {"agent": _line(agent)[:60] or "the agent", "call_so_far": so_far,
+                      "owner_said": _line(line)},
+            "model": memory.JEV_MODEL, "questions": {"route": ROUTE_QUESTION}}
 
 
 def _hint(line):
@@ -181,6 +228,27 @@ def claim(line):
     return {"claimed": p > 0.5, "p": round(p, 3)}
 
 
+def route(agent, line, turns=None):
+    """{to_agent, p}. The voice keeps it, at 0, whenever there is nothing safe to say: a missed
+    route costs nothing, because the voice can still ask the agent itself."""
+    started = time.monotonic()
+    p, why = 0.0, ""
+    if not _line(line):
+        why = "empty line"
+    else:
+        answers, why = _ask(route_payload(agent, line, turns))
+        got = (answers or {}).get("route")
+        value = got.get("noul") if isinstance(got, dict) else None
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            p = max(0.0, min(1.0, float(value)))
+        elif not why:
+            why = "no answer"
+    ms = round((time.monotonic() - started) * 1000)
+    log.info("voice judge route: %s %.2f, %d ms%s, line %r", "agent" if p > 0.5 else "voice",
+             p, ms, f", {why}" if why else "", _hint(line))
+    return {"to_agent": p > 0.5, "p": round(p, 3)}
+
+
 def judge(body):
     """The route's one entry. A kind it does not know is a ValueError, which the route says as 400."""
     body = body if isinstance(body, dict) else {}
@@ -189,4 +257,7 @@ def judge(body):
         return reply(body.get("proposal_id"), body.get("line"))
     if kind == "claim":
         return claim(body.get("line"))
-    raise ValueError("kind must be reply or claim")
+    if kind == "route":
+        turns = body.get("turns") if isinstance(body.get("turns"), list) else None
+        return route(body.get("agent"), body.get("line"), turns)
+    raise ValueError("kind must be reply, claim or route")

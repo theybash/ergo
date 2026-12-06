@@ -141,19 +141,19 @@ def _since(path, after):
         _tails[str(path)] = held
     with open(path, "rb") as fh:
         fh.seek(held["upto"])
-        chunk = fh.read()
-    # Only whole lines. A row still being written is read next time.
-    end = chunk.rfind(b"\n") + 1
-    for line in chunk[:end].split(b"\n"):
-        if b'"assistant"' not in line or b'"usage"' not in line:
-            continue
-        row = _parse(line)
-        if not isinstance(row, dict) or row.get("type") != "assistant":
-            continue
-        msg = row.get("message") or {}
-        if msg.get("id") and isinstance(msg.get("usage"), dict):
-            held["replies"][msg["id"]] = (msg.get("model"), msg["usage"])
-    held["upto"] += end
+        # Leave an incomplete final row for the next read.
+        for line in fh:
+            if not line.endswith(b"\n"):
+                break
+            held["upto"] += len(line)
+            if b'"assistant"' not in line or b'"usage"' not in line:
+                continue
+            row = _parse(line)
+            if not isinstance(row, dict) or row.get("type") != "assistant":
+                continue
+            msg = row.get("message") or {}
+            if msg.get("id") and isinstance(msg.get("usage"), dict):
+                held["replies"][msg["id"]] = (msg.get("model"), msg["usage"])
     dollars, out, given = 0.0, 0, 0
     for model, used in held["replies"].values():
         dollars += price(model, used) or 0.0
@@ -188,12 +188,11 @@ def _number(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def agent_usage(rec):
+def agent_usage(rec, path):
     """One row of the agents table. Every number is None when the file does not say."""
     row = {"id": rec["id"], "name": rec["name"], "cost_usd": None, "tokens_out": None,
            "tokens_in": None,
            "model": None, "session_started": None}
-    path = transcript.session_file(rec)
     if path is None:
         return row
     cost, model, extra = _scan_cached(path)
@@ -226,7 +225,12 @@ def agents():
         now = clock.now()
         if _list["agents"] is not None and now - _list["at"] < CACHE_SECONDS:
             return _list["agents"]
-        rows = [agent_usage(r) for r in registry.all()]
+        sessions = [(rec, transcript.session_file(rec)) for rec in registry.all()]
+        active = {str(path) for _, path in sessions if path is not None}
+        for cache in (_files, _tails):
+            for path in cache.keys() - active:
+                del cache[path]
+        rows = [agent_usage(rec, path) for rec, path in sessions]
         # No record sorts after a record of nought.
         rows.sort(key=lambda r: (r["cost_usd"] is None, -(r["cost_usd"] or 0.0)))
         _list["at"], _list["agents"] = now, rows

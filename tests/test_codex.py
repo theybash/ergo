@@ -30,6 +30,41 @@ class Frames(Case):
         ])
 
 
+class Lifecycle(Case):
+    def test_a_failed_stop_keeps_the_engine_open_until_it_can_stop(self):
+        from unittest.mock import Mock, patch
+
+        on_exit = Mock()
+        engine = codex.CodexEngine("box", on_event=Mock(), on_exit=on_exit)
+        engine._queue.append("waiting message")
+        with patch.object(engine, "_kill", side_effect=[False, True]):
+            self.assertFalse(engine.terminate())
+            self.assertTrue(engine.alive())
+            self.assertEqual(engine._queue, ["waiting message"])
+            on_exit.assert_not_called()
+
+            self.assertTrue(engine.terminate(force=True))
+            self.assertFalse(engine.alive())
+            on_exit.assert_called_once_with(engine)
+
+
+    def test_a_lost_thread_is_forgotten_and_the_message_runs_fresh(self):
+        import io
+        from unittest.mock import Mock, patch
+        from commandcenter import registry
+
+        engine = codex.CodexEngine("box", on_event=Mock())
+        engine.thread, engine._last_text = "t-old", "hello"
+        engine.stderr.append("Error: thread/resume failed: no rollout found for thread id t-old")
+        proc = Mock(stdout=io.BytesIO(b""), wait=Mock(return_value=1))
+        with patch.object(engine, "_run", return_value=True) as run, \
+                patch.object(registry, "update") as update:
+            engine._read(proc)
+        run.assert_called_once_with("hello")
+        update.assert_called_once_with("box", codex_thread=None)
+        self.assertIsNone(engine.thread)
+
+
 class Env(Case):
     def test_a_codex_run_never_sees_the_openai_key(self):
         import os

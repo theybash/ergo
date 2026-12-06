@@ -17,6 +17,7 @@ across a network hop and boot ordering, and buys crash isolation that timeouts a
 provide. Timeouts before supervisors: split it when something actually hangs.
 """
 
+import ipaddress
 import os
 import signal
 import threading
@@ -32,8 +33,13 @@ def main():
 
     # A new house gets its assistant and creator before anything can ask for them.
     starter.seed()
-    httpd = server.serve()
     stop = threading.Event()
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+
+    status.follow_broker()
+    servers.follow_broker()
+    httpd = server.serve()
 
     # The process writes its own pid. A wrapper script cannot: setsid forks, so the pid the
     # shell sees belongs to a process that has already gone, and every later stop signals
@@ -43,70 +49,61 @@ def main():
         with open(pidfile, "w") as fh:
             fh.write(str(os.getpid()))
 
-    signal.signal(signal.SIGINT, lambda *_: stop.set())
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    from commandcenter import sampler
+    from commandcenter import instructions, phone, sampler
     sampler.install()
 
-    log.info("daemon up on http://%s:%s", config.BIND, config.PORT)
     log.info("state %s, views %s, logs %s", config.VAR, config.VIEWS, logs.current_file())
-    # Which frontend, every time. PLATFORM_WEB is set outside the process, so after a restart the
-    # log is the only thing that says whether the old console or the React one came up.
     log.info("frontend %s", config.WEB)
-    log.info("door: tailnet only%s", " plus a token" if config.TOKEN else "")
+    if config.WEB == config.ROOT / "web" and any(
+            not (config.WEB / "vendor" / name).is_file()
+            for name in ("xterm.css", "xterm.js", "addon-fit.js")):
+        log.warning("legacy console terminal files are missing. Run tools/fetch-vendor.sh")
+    bind, port = httpd.server_address
+    if ipaddress.ip_address(bind).is_loopback:
+        log.info("door: loopback bind. Direct connections are local")
+    else:
+        log.info("door: loopback and tailnet peers%s", " or a valid bearer token" if config.TOKEN else "")
 
-    # Two ears on the broker's announcements, attached before anything can wake. The first writes
-    # down what is awake so a restart can put it back; the second starts an agent's own server when
-    # the agent wakes, which is answer 5 of the daemon grill.
-    status.follow_broker()
-    servers.follow_broker()
+    http_thread = threading.Thread(target=httpd.serve_forever, name="http", daemon=True)
+    cron_thread = inbox_thread = None
+    try:
+        instructions.recover()
+        # Missed jobs are recorded before HTTP can accept requests or restored agents can run.
+        telegram.start()
+        cron.recover_closed_tasks()
+        cron.catch_up()
+        if stop.is_set():
+            return
 
-    # The accept loop runs in its own thread and the main thread waits for a signal. The obvious
-    # arrangement, serving in the main thread and shutting down from the handler, deadlocks:
-    # shutdown() waits for the serving loop to finish, and the loop cannot finish because its
-    # thread is inside the handler. The symptom is a process that ignores Ctrl-C and holds the
-    # port, which cost an hour of "address already in use" before it was found.
-    threading.Thread(target=httpd.serve_forever, name="http", daemon=True).start()
-
-    # The bridge first, because everything below it reports through the bridge. A missed job with
-    # nowhere to say so is the failure this whole ordering exists to avoid.
-    telegram.start()
-
-    # Then the last configuration, answer 19. Servers before agents: a server outlives its agent's
-    # terminal, so the screens are right even while the agents are still loading their
-    # conversations back.
-    servers.start()
-    servers.restore()
-    broker.restore()
-
-    # Say what was missed while the laptop was shut, and run none of it. Answer 1, and the one
-    # decision here that a normal scheduler gets the other way round.
-    cron.catch_up()
-    cron.start()
-    # Watch jobs arm again. A change made while the daemon was down is not replayed.
-    watch.start()
-    # The inbox's two pings, the morning brief and a "now" item, looked at every half minute.
-    inbox.start()
-
-    stop.wait()
-
-    log.info("stopping")
-    # Said before anything is closed. Everything after this is the shutdown, and the record has to
-    # tell the difference: an agent slept on the way out is still an agent that was meant to be up.
-    status.stopping()
-    cron.stop()
-    watch.stop()
-    inbox.stop()
-    telegram.stop()
-    # The servers stop with the daemon, because they are its children and systemd sweeps the whole
-    # group anyway. The record of what was wanted survives, so the next start brings them back.
-    servers.stop_all()
-    # Agents are put to sleep rather than left running. Their conversations are on disk, so
-    # sleeping loses nothing, and a terminal with nobody reading it is unreachable.
-    broker.shutdown_all()
-    httpd.shutdown()
-    httpd.server_close()
-    log.info("stopped")
+        phone.start()
+        # Restored agents can call the tools as soon as they wake.
+        http_thread.start()
+        log.info("daemon up on http://%s:%s", bind, port)
+        servers.start()
+        servers.restore()
+        broker.restore()
+        server.start_background()
+        cron_thread = cron.start()
+        watch.start()
+        inbox_thread = inbox.start()
+        stop.wait()
+    finally:
+        log.info("stopping")
+        status.stopping()
+        httpd.draining = True
+        cron.stop()
+        inbox.stop()
+        if http_thread.is_alive():
+            httpd.shutdown()
+        watch.stop()
+        telegram.stop()
+        for worker in (cron_thread, inbox_thread):
+            if worker is not None:
+                worker.join(timeout=5)
+        servers.stop_all()
+        broker.shutdown_all()
+        httpd.server_close()
+        log.info("stopped")
 
 
 if __name__ == "__main__":

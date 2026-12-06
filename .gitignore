@@ -23,3 +23,9 @@ ergo-run.sh
 # Build outputs and installed packages.
 web-react/dist/
 node_modules/
+
+# Per-installation credentials.
+google-services.json
+*.jks
+*.keystore
+keystore.properties

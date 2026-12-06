@@ -109,6 +109,13 @@ class Answering(CallCase):
         # The door answers nothing: the ring is still up.
         self.assertIsNotNone(inbox.ringing())
 
+    def test_calling_the_agent_whose_ring_is_up_answers_the_ring(self):
+        ring = self.ring()
+        got = voice.open_call("v=0 offer", caller="agent:" + self.rec["id"])
+        self.assertEqual(got["caller"]["call"], ring["call"])
+        self.assertIn("payment failed", self.session()["instructions"])
+        self.assertEqual(agentcall.get(ring["call"])["outcome"], "answered")
+
     def test_an_offer_during_a_ring_is_the_agents_call(self):
         ring = self.ring()
         got = voice.open_call("v=0 offer")
@@ -118,7 +125,7 @@ class Answering(CallCase):
         self.assertNotIn("Welcome back", session["instructions"])
         self.assertEqual(session["audio"]["output"]["voice"], config.AGENT_VOICE)
         self.assertIs(session["store"], False)
-        self.assertEqual([t["name"] for t in self.backend()["tools"]], ["propose", "confirm", "cancel", "ask_agent", "end_call"])
+        self.assertEqual([t["name"] for t in self.backend()["tools"]], ["propose", "confirm", "cancel", "ask_agent", "qa_answer", "end_call"])
         self.assertEqual(got["caller"]["agent"], "portfolio-manager")
         # Answered: the ring stops, and the front desk will not read the item again.
         self.assertIsNone(inbox.ringing())
@@ -146,7 +153,6 @@ class Answering(CallCase):
         self.assertEqual(len(agentcall.conversation(self.rec)), 10)
 
     def test_the_voice_speaks_as_the_agent_never_as_its_relay(self):
-        # 20 Oct 2026: "That was the agent's proposed fix. I was just relaying it."
         self.ring()
         voice.open_call("v=0 offer")
         for said in (self.session()["instructions"], self.backend()["instructions"]):
@@ -200,13 +206,17 @@ class Tools(CallCase):
         self.ring()
         return voice.open_call("v=0 offer")["session_id"]
 
-    def wait_send(self):
-        agentcall.wait()
-        import time
-        for _ in range(50):
-            if self.sends:
-                break
-            time.sleep(0.02)
+    def confirm_tell(self, session, proposal_id, **options):
+        with unittest.mock.patch.object(voice, "threading") as work:
+            result = agentcall.tool(session, "confirm", {"id": proposal_id, **options})
+        if result["ok"]:
+            work.Thread.assert_called_once()
+            work.Thread.return_value.start.assert_called_once_with()
+            worker = work.Thread.call_args.kwargs
+            worker["target"](*worker["args"], **worker["kwargs"])
+        else:
+            work.Thread.assert_not_called()
+        return result
 
     def test_a_confirmed_ask_waits_for_the_call_to_end_and_goes_once_with_it(self):
         sid = self.open()
@@ -214,17 +224,15 @@ class Tools(CallCase):
         made = agentcall.tool(sid, "propose", {"text": "Pay it from the second card.",
                                                "agent": "job-search"})
         self.assertIn("Pay it from the second card", made["readback"])
-        got = agentcall.tool(sid, "confirm", {"id": made["id"]})
+        got = self.confirm_tell(sid, made["id"])
         self.assertTrue(got["ok"])
         self.assertNotIn("agent", got, "the call must not wait on its own agent")
         self.assertNotIn("Pay it", got["said"], "the voice is not handed their words to repeat")
-        import time
-        time.sleep(0.1)
         self.assertEqual(self.sends, [], "nothing breaks into the agent while the call is on")
-        self.assertFalse(agentcall.tool(sid, "confirm", {"id": made["id"]})["ok"], "once only")
+        self.assertFalse(self.confirm_tell(sid, made["id"])["ok"], "once only")
 
         agentcall.finish(call_id)
-        self.wait_send()
+        agentcall.wait()
         self.assertEqual(len(self.sends), 1, "one message, after the call")
         self.assertEqual(self.sends[0]["agent"], "portfolio-manager")
         self.assertIn("What they asked you to do on the call:\n- Pay it from the second card.",
@@ -233,13 +241,8 @@ class Tools(CallCase):
     def test_mid_call_the_agent_can_read_the_call_and_the_voice_can_hang_up(self):
         sid = self.open()
         made = agentcall.tool(sid, "propose", {"text": "Add an end call tool."})
-        agentcall.tool(sid, "confirm", {"id": made["id"]})
-        import time
-        for _ in range(50):
-            live = agentcall.listing("portfolio-manager")[-1]
-            if live["asks"]:
-                break
-            time.sleep(0.02)
+        self.assertTrue(self.confirm_tell(sid, made["id"])["ok"])
+        live = agentcall.listing("portfolio-manager")[-1]
         self.assertIsNone(live["ended_at"])
         self.assertEqual(live["asks"], ["Add an end call tool."], "what call_transcript reads")
         self.assertTrue(agentcall.tool(sid, "end_call", {})["hangup"])
@@ -253,25 +256,20 @@ class Tools(CallCase):
         made = agentcall.tool(sid, "propose", {"text": "Ship it.", "now": True})
         self.assertTrue(made["choose"], "into its work is their to choose, never Auto's")
         self.assertIn("in the middle of work", made["readback"])
-        agentcall.tool(sid, "confirm", {"id": made["id"]})
-        self.wait_send()
+        self.assertTrue(self.confirm_tell(sid, made["id"])["ok"])
         self.assertEqual(self.sends[0]["text"], "[From the call with the owner] Ship it.",
                          "sent during the call")
         busy[0] = False
         later = agentcall.tool(sid, "propose", {"text": "Then tidy up.", "now": True})
         self.assertFalse(later["choose"])
-        agentcall.tool(sid, "confirm", {"id": later["id"], "later": True})
-        import time
-        time.sleep(0.1)
+        self.assertTrue(self.confirm_tell(sid, later["id"], later=True)["ok"])
         self.assertEqual(len(self.sends), 1, "kept for the end, as they chose")
 
     def test_cancel_drops_it_and_nothing_goes(self):
         sid = self.open()
         made = agentcall.tool(sid, "propose", {"text": "Sell it all."})
         self.assertTrue(agentcall.tool(sid, "cancel", {"id": made["id"]})["ok"])
-        self.assertFalse(agentcall.tool(sid, "confirm", {"id": made["id"]})["ok"])
-        import time
-        time.sleep(0.05)
+        self.assertFalse(self.confirm_tell(sid, made["id"])["ok"])
         self.assertEqual(self.sends, [])
 
     def test_a_call_cannot_confirm_the_desks_proposal(self):
@@ -290,6 +288,38 @@ class Tools(CallCase):
         got = agentcall.tool(sid, "ask_agent", {"question": "which card?"})
         self.assertEqual(got["reply"], "It is card two.")
         self.assertEqual(asked, [("portfolio-manager", agentcall.ASK_SECONDS)])
+
+    def test_a_routed_line_goes_word_for_word_with_progress_and_the_answer(self):
+        import threading
+        from commandcenter import voiceroute
+        sid = self.open()
+        self.addCleanup(voiceroute.reset)
+        for name, value in (("FIRST", 0.05), ("EVERY", 0.05)):
+            self.addCleanup(setattr, voiceroute, name, getattr(voiceroute, name))
+            setattr(voiceroute, name, value)
+        real_busy, real_ask = agentcall._busy, cords.ask
+        agentcall._busy = lambda agent: False
+        self.addCleanup(setattr, agentcall, "_busy", real_busy)
+        self.addCleanup(setattr, cords, "ask", real_ask)
+        asked, go = [], threading.Event()
+
+        def ask(agent, text, timeout=0, working_limit=None):
+            asked.append(text)
+            broker._frame(agent, {"t": "tool", "name": "Read", "summary": "notes.md"})
+            go.wait(5)
+            return "The build passed at nine."
+        cords.ask = ask
+        started = agentcall.tool(sid, "route", {"text": "did  the build pass"})
+        self.assertTrue(started["ok"])
+        moment = agentcall.tool(sid, "route_wait", {"id": started["id"], "step": 0})
+        self.assertEqual((moment["done"], moment["step"], moment["doing"]),
+                         (False, 1, ["reading files"]))
+        self.assertIn("[the owner, on a voice call with you, said] did the build pass", asked[0])
+        self.assertFalse(agentcall.tool(sid, "ask_agent", {"question": "build?"})["ok"],
+                         "the same words are not asked twice")
+        go.set()
+        got = agentcall.tool(sid, "route_wait", {"id": started["id"], "step": 1})
+        self.assertEqual((got["done"], got["reply"]), (True, "The build passed at nine."))
 
     def test_now_into_a_free_agent_waits_for_its_answer_and_hands_it_to_the_voice(self):
         sid = self.open()
@@ -320,6 +350,42 @@ class Record(CallCase):
         self.assertEqual(voice.calls(10), [])
         self.assertEqual(len(agentcall.get(ring["call"])["turns"]), 2)
 
+    def test_startup_sweep_loads_closed_call_details_only_on_demand(self):
+        ring = self.ring()
+        sid = voice.open_call("v=0 offer")["session_id"]
+        call_id = ring["call"]
+        agentcall.turn(call_id, "you", "Keep this in the call history.")
+        agentcall.tell(self.rec["id"], "Check the result.", call_id)
+        agentcall.session_ended(sid, 29, "hangup")
+        agentcall.wait()
+        path = agentcall._file(self.rec["id"])
+        before = path.read_bytes()
+
+        agentcall.reset()
+        agentcall.sweep()
+        state = agentcall._held()
+        self.assertNotIn("turns", state["calls"][call_id])
+        self.assertNotIn("asks", state["calls"][call_id])
+        row = agentcall.listing(self.rec["id"])[-1]
+        self.assertEqual(row["turns"][0]["text"], "Keep this in the call history.")
+        self.assertEqual(row["asks"], ["Check the result."])
+        self.assertEqual(row["seconds"], 29)
+        self.assertTrue(agentcall.get(call_id)["told"])
+        self.assertEqual(state["active"], {})
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_both_call_journals_recover_after_a_torn_line(self):
+        ring = self.ring()
+        voice.open_call("v=0 offer")
+        for path in (agentcall._file(self.rec["id"]), voice._calls_file()):
+            with path.open("a") as stream:
+                stream.write('{"event":')
+        agentcall.turn(ring["call"], "you", "Agent call continues.")
+        voice.say_down("you", "Front desk call continues.")
+        agentcall.reset()
+        self.assertEqual(agentcall.get(ring["call"])["turns"][-1]["text"], "Agent call continues.")
+        self.assertEqual(voice.calls()[-1]["text"], "Front desk call continues.")
+
     def test_a_line_for_a_call_not_answered_is_refused(self):
         ring = self.ring()
         self.assertIsNone(agentcall.turn(ring["call"], "you", "hello"))
@@ -342,6 +408,39 @@ class Record(CallCase):
         self.assertIn("The owner: Use the second card.\nYou: Noted, I will retry with it.", text)
         self.assertTrue(self.sends[-1]["wake"])
 
+    def test_an_old_end_beacon_cannot_hang_up_a_resumed_call_after_restart(self):
+        ring = self.ring()
+        first = voice.open_call("v=0 offer")["session_id"]
+        agentcall.session_ended(first, 20, "pause")
+        self.opened["session"]["id"] = "live_resumed"
+        newer = voice.open_call("v=0 offer", caller=ring["call"],
+                                resume=[{"who": "you", "text": "continue"}])["session_id"]
+
+        agentcall.reset()
+        agentcall.session_ended(first, 21, "pagehide")
+        self.assertIsNone(agentcall.get(ring["call"])["ended_at"])
+        self.assertFalse(agentcall.tool(first, "end_call")["ok"])
+        agentcall.session_ended(newer, 30, "hangup")
+        self.assertTrue(agentcall.get(ring["call"])["ended_at"])
+
+    def test_restart_recovers_an_ended_call_whose_report_never_started(self):
+        from unittest.mock import patch
+
+        ring = self.ring()
+        sid = voice.open_call("v=0 offer")["session_id"]
+        agentcall.turn(ring["call"], "you", "Keep the call result.")
+        with patch.object(agentcall, "_queue_report"):
+            agentcall.session_ended(sid, 60, "hangup")
+        self.assertEqual(self.sends, [])
+        agentcall.reset()
+        agentcall.sweep()
+        agentcall.wait()
+        self.assertTrue(agentcall.get(ring["call"])["told"])
+        self.assertIn("Keep the call result.", self.sends[0]["text"])
+        agentcall.sweep()
+        agentcall.wait()
+        self.assertEqual(len(self.sends), 1)
+
     def test_a_call_where_owner_said_nothing_sends_no_transcript(self):
         ring = self.ring()
         sid = voice.open_call("v=0 offer")["session_id"]
@@ -360,6 +459,17 @@ class Record(CallCase):
         self.assertEqual(calls[-1]["how"], "unanswered")
         self.assertIsNone(calls[-1]["audio"], "no voicemail: a missed call is a text")
 
+    def test_an_expired_ring_does_not_open_a_voice_session(self):
+        ring = self.ring()
+        clock.advance(inbox.RING_SECONDS)
+        with self.assertRaisesRegex(ValueError, "ring has ended"):
+            voice.open_call("v=0 offer", caller=ring["call"])
+        agentcall.sweep()
+        with self.assertRaisesRegex(ValueError, "ring has ended"):
+            voice.open_call("v=0 offer", caller=ring["call"])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(agentcall.get(ring["call"])["outcome"], "missed")
+
     def test_declined_and_call_me_back_are_missed(self):
         ring = self.ring()
         inbox.decline(ring["id"])
@@ -368,6 +478,12 @@ class Record(CallCase):
         other = self.ring(text="A second urgent thing.")
         inbox.callback(other["id"])
         self.assertEqual(agentcall.get(other["call"])["how"], "callback")
+
+    def test_a_busy_phone_is_a_missed_call_marked_busy(self):
+        ring = self.ring()
+        inbox.decline(ring["id"], "busy")
+        self.assertIsNone(inbox.ringing())
+        self.assertEqual(agentcall.get(ring["call"])["how"], "busy")
 
     def test_a_newer_ring_makes_the_older_one_missed(self):
         first = self.ring()
@@ -384,7 +500,7 @@ class Record(CallCase):
         self.assertFalse(got["capture"])
         voice.open_call("v=0 offer")
         # The session opens knowing the clip played, so no note is appended mid-call for the
-        # voice to answer aloud ("Okay, noted.", 22 October 2026).
+        # voice to answer aloud.
         line = self.session()["instructions"]
         self.assertIn("plays to them in your voice", line)
         self.assertNotIn("Open the call with exactly", line)
@@ -502,8 +618,10 @@ class Routes(CallCase):
         import http.client
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         payload = json.dumps(body or {}) if method == "POST" else None
-        conn.request(method, path, body=payload,
-                     headers={"Content-Type": "application/json"} if payload else {})
+        headers = {"Content-Type": "application/json"} if payload else {}
+        if method == "POST" and path.startswith("/api/voice/"):
+            headers["X-Forwarded-For"] = "fd7a:115c:a1e0::2"
+        conn.request(method, path, body=payload, headers=headers)
         reply = conn.getresponse()
         data = reply.read()
         conn.close()
@@ -592,7 +710,7 @@ class Outgoing(CallCase):
         self.assertNotIn("because of this", session["instructions"])
         self.assertIn("## Why this call", self.backend()["instructions"])
         self.assertEqual(session["audio"]["output"]["voice"], config.AGENT_VOICE)
-        self.assertEqual([t["name"] for t in self.backend()["tools"]], ["propose", "confirm", "cancel", "ask_agent", "end_call"])
+        self.assertEqual([t["name"] for t in self.backend()["tools"]], ["propose", "confirm", "cancel", "ask_agent", "qa_answer", "end_call"])
         call = agentcall.get(got["caller"]["call"])
         self.assertEqual(call["outcome"], "outgoing")
         self.assertIn("id", agentcall.tool(got["session_id"], "propose", {"text": "x"}))
@@ -666,3 +784,11 @@ class Opening(unittest.TestCase):
     def test_a_word_that_only_starts_with_the_name_stays(self):
         self.assertEqual(agentcall.opening_line(self.REC, "Adaptive rules apply."),
                          "Hi, it's Ada. Adaptive rules apply.")
+
+
+class VoiceStyle(unittest.TestCase):
+    def test_the_voice_never_reads_his_mood(self):
+        """14 Nov 2026: Ada said "you look upset" while the owner said nothing."""
+        from commandcenter import agentcall
+        self.assertNotIn("sounds unsure or annoyed", agentcall.VOICE_DEFAULT)
+        self.assertIn("Never comment on his mood", agentcall.VOICE_DEFAULT)

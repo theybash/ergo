@@ -32,8 +32,7 @@
 // ONE LINK PER PROCESS. When a link that was up closes, this process exits and systemd starts a
 // fresh one. Once, a reconnect inside the same process came back "linked" but deaf: the
 // link was up and nothing arrived for 16 minutes, so an @ergo was missed. Whatever hung stays
-// in the process that hung. A message the hung process never confirmed is sent again by WhatsApp
-// to the new one, so the gap fills itself. If the link stays up but nothing arrives for
+// in the process that hung. WhatsApp can redeliver messages on a fresh link. If nothing arrives for
 // DEAF_MINUTES in the daytime, the bridge treats itself as deaf, says so, and exits the same way.
 
 import crypto from 'node:crypto'
@@ -43,7 +42,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import makeWASocket, {
-  Browsers, DisconnectReason, downloadMediaMessage, fetchLatestBaileysVersion,
+  Browsers, DisconnectReason, downloadMediaMessage, fetchLatestBaileysVersion, fetchLatestWaWebVersion,
   normalizeMessageContent, useMultiFileAuthState,
 } from '@whiskeysockets/baileys'
 
@@ -194,12 +193,20 @@ function allowlist () {
   // Re-read when the daemon changes it, so a chat followed on Config counts at once.
   const file = path.join(DIR, 'chats.json')
   let at = 0
-  try { at = fs.statSync(file).mtimeMs } catch { allow = {}; return allow }
+  try {
+    const st = fs.statSync(file)
+    at = `${st.ino}:${st.mtimeMs}`
+  } catch { allowAt = 0; allow = {}; return allow }
   if (at !== allowAt) {
     allow = readJson(file, {}) || {}
     allowAt = at
   }
   return allow
+}
+
+function followsAt (chat, at) {
+  const route = allowlist()[chat]
+  return !!(route?.agent && at >= Math.max(route.followed_at || 0, route.read_from || 0))
 }
 
 // -- turning a message into one line ---------------------------------------------
@@ -233,12 +240,14 @@ export function describe (content) {
 
 // -- photos and files --------------------------------------------------------------
 // A photo or a file (a PDF, a sheet, a document) in a followed chat is downloaded once and kept
-// beside the messages, so an agent can open it (from user feedback: "you can also download
-// the files, be it PDF or Excel"). Never video or audio, never a file over FILE_MB, and never from a
-// chat he does not follow.
+// beside the messages, so an agent can open it. Audio and voice notes too, so an agent he calls with @ergo can
+// transcribe them. Never video, never a file over FILE_MB, and never
+// from a chat he does not follow.
 
 const EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' }
 const FILE_MB = 50
+const AUDIO = { 'audio/ogg': 'ogg', 'audio/mp4': 'm4a', 'audio/mpeg': 'mp3', 'audio/aac': 'aac',
+  'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/webm': 'webm', 'audio/amr': 'amr' }
 
 // The extension the sender's file name has, letters and digits only, or one from its type.
 function extOf (doc) {
@@ -248,13 +257,15 @@ function extOf (doc) {
   return EXT[type] || { 'application/pdf': 'pdf' }[type] || 'bin'
 }
 
-async function savePhoto (sock, msg, chat) {
+async function savePhoto (sock, msg, chat, stillFollowed = () => true) {
   const m = normalizeMessageContent(msg.message)
   const image = m?.imageMessage
   const doc = m?.documentMessage
-  if (!(image || doc) || !msg.key?.id) return null
-  if (doc && Number(doc.fileLength || 0) > FILE_MB * 1024 * 1024) return null
-  const ext = image ? (EXT[image.mimetype] || 'jpg') : extOf(doc)
+  const audio = m?.audioMessage
+  if (!(image || doc || audio) || !msg.key?.id) return null
+  if ((doc || audio) && Number((doc || audio).fileLength || 0) > FILE_MB * 1024 * 1024) return null
+  const ext = image ? (EXT[image.mimetype] || 'jpg')
+    : audio ? (AUDIO[String(audio.mimetype || '').split(';')[0]] || 'ogg') : extOf(doc)
   const file = path.join(MEDIA, `${safeId(chat)}__${safeId(msg.key.id)}.${ext}`)
   if (fs.existsSync(file)) return file
   // An old photo has usually left WhatsApp's servers; reuploadRequest asks the phone to put it back.
@@ -262,19 +273,39 @@ async function savePhoto (sock, msg, chat) {
     downloadMediaMessage(msg, 'buffer', {}, { logger: quiet, reuploadRequest: sock.updateMediaMessage }),
     new Promise((resolve, reject) => setTimeout(() => reject(new Error('timeout')), 60000)),
   ])
+  if (!stillFollowed()) return null
   fs.writeFileSync(file, data, { mode: 0o600 })
   return file
 }
 
-// Ids already written, so a message delivered twice is kept once.
-const written = new Set()
+// Message IDs belong to a chat. Keep them for as long as the message files.
+const written = new Map()
+const messageKey = (chat, id) => JSON.stringify([chat, id])
 
 function seedWritten () {
   for (const f of fs.readdirSync(MESSAGES)) {
     if (!f.endsWith('.jsonl')) continue
     for (const line of fs.readFileSync(path.join(MESSAGES, f), 'utf8').split('\n')) {
-      try { const r = JSON.parse(line); if (r.id) written.add(r.id) } catch {}
+      try {
+        const { chat, id, at } = JSON.parse(line)
+        if (chat && id && Number.isFinite(at)) written.set(messageKey(chat, id), at)
+      } catch {}
     }
+  }
+}
+
+function appendMessage (chat, line) {
+  const file = path.join(MESSAGES, `${safeId(chat)}.jsonl`)
+  const fd = fs.openSync(file, 'a+', 0o600)
+  try {
+    const size = fs.fstatSync(fd).size
+    const last = Buffer.alloc(1)
+    if (size) fs.readSync(fd, last, 0, 1, size - 1)
+    // A stop during append can leave a partial row. Start the next row on its own line.
+    const prefix = size && last[0] !== 10 ? '\n' : ''
+    fs.appendFileSync(fd, prefix + JSON.stringify(line) + '\n')
+  } finally {
+    fs.closeSync(fd)
   }
 }
 
@@ -300,16 +331,17 @@ export async function onMessage (sock, msg) {
   const chat = await chatIdOf(sock, key)
   const kind = kindOf(chat)
   if (!kind) return
-  const at = Number(msg.messageTimestamp || 0) || Math.floor(Date.now() / 1000)
+  const stamp = Number(msg.messageTimestamp || 0)
+  const at = Number.isFinite(stamp) && stamp > 0 ? stamp : 0
 
   // Every chat is noted by name so the owner can pick it on Config. Never what was said.
   if (kind === 'dm') noteChat(chat, contactNames.get(chat) || (!key.fromMe && msg.pushName) || null, at, !!key.fromMe)
   else noteChat(chat, null, at, !!key.fromMe)
 
   // Not followed: dropped here, written nowhere.
-  const entry = allowlist()[chat]
-  if (!entry || !entry.agent) return
-  if (key.id && written.has(key.id)) return
+  if (!at || !followsAt(chat, at)) return
+  const once = key.id ? messageKey(chat, key.id) : null
+  if (once && written.has(once)) return
   if (at * 1000 < Date.now() - KEEP_DAYS * DAY) return
 
   const text = describe(msg.message)
@@ -323,24 +355,33 @@ export async function onMessage (sock, msg) {
   }
   // me: the owner's own line. The daemon reads it, so a contact with the same name is never taken for the owner.
   const line = { id: key.id || null, at, chat, from, me: !!key.fromMe, text }
+  // Claimed before the download waits, so a second delivery that arrives meanwhile is dropped.
+  if (once) written.set(once, at)
   step = 'downloading a photo or file'
   try {
-    const file = await savePhoto(sock, msg, chat)
+    const file = await savePhoto(sock, msg, chat, () => followsAt(chat, at))
     if (file) line.media = file
   } catch (e) { log(`a photo or file could not be downloaded: ${e?.message || 'error'}`) }
   step = 'writing the message'
-  fs.appendFileSync(path.join(MESSAGES, `${safeId(chat)}.jsonl`), JSON.stringify(line) + '\n',
-    { mode: 0o600 })
-  if (key.id) written.add(key.id)
-  // "@ergo" in a followed chat, from the owner or anyone in it, means: now. The daemon reads the
+  if (!followsAt(chat, at)) {
+    if (once) written.delete(once)
+    return
+  }
+  try {
+    appendMessage(chat, line)
+  } catch (e) { if (once) written.delete(once); throw e }
+  // "@ergo" (or the old "@ergo") in a followed chat, from the owner or anyone in it, means: now. The daemon reads the
   // message from the file itself and wakes the chat's agent; this poke only says where to look.
-  if (/@ergo\b/i.test(text)) poke('mention')
+  if (/@(ergo|ergo)\b/i.test(text)) poke('mention')
 }
 
 // -- keeping 30 days ---------------------------------------------------------------
 
 function prune () {
   const cutoff = Date.now() / 1000 - KEEP_DAYS * 24 * 3600
+  for (const [key, at] of written) {
+    if (at < cutoff) written.delete(key)
+  }
   let dropped = 0
   for (const f of fs.readdirSync(MESSAGES)) {
     if (!f.endsWith('.jsonl')) continue
@@ -377,7 +418,7 @@ function missingPhotos () {
     for (const l of fs.readFileSync(path.join(MESSAGES, f), 'utf8').split('\n')) {
       try { const r = JSON.parse(l); if (r.id) rows.push(r) } catch {}
     }
-    const photos = rows.filter(r => /^\[(photo|document:)/.test(r.text || '') && !r.media)
+    const photos = rows.filter(r => /^\[(photo|document:|voice note|audio)/.test(r.text || '') && !r.media)
     if (!photos.length || !allowlist()[photos[0].chat]?.agent) continue
     const newest = rows[rows.length - 1]
     const back = rows.length - rows.indexOf(photos[0]) + 5
@@ -414,10 +455,13 @@ async function fromHistory (sock, messages) {
   for (const msg of messages || []) {
     const id = msg.key?.id
     const chat = id && wanted.get(id)
-    if (!chat) continue
+    const at = Number(msg.messageTimestamp || 0)
+    if (!chat || !Number.isFinite(at) || at <= 0 || !followsAt(chat, at)) continue
     try {
-      const file = await savePhoto(sock, msg, chat)
-      if (file) { setMedia(chat, id, file); wanted.delete(id); log('an old photo or file was saved') }
+      const file = await savePhoto(sock, msg, chat, () => followsAt(chat, at))
+      if (file && followsAt(chat, at)) {
+        setMedia(chat, id, file); wanted.delete(id); log('an old photo or file was saved')
+      }
     } catch (e) { log(`an old photo or file could not be downloaded: ${e?.message || 'error'}`) }
   }
 }
@@ -507,7 +551,10 @@ function state (s, detail) {
 async function connect () {
   const { state: auth, saveCreds } = await useMultiFileAuthState(CREDS)
   let version
-  try { ({ version } = await fetchLatestBaileysVersion()) } catch {}
+  // WhatsApp's own current web version first. Baileys' list lags behind it, and WhatsApp
+  // refuses an old version with 405 (1 Dec 2026: 405 on every try for seven hours).
+  try { ({ version } = await fetchLatestWaWebVersion({})) } catch {}
+  if (!version) { try { ({ version } = await fetchLatestBaileysVersion()) } catch {} }
 
   const sock = makeWASocket({
     auth,
@@ -715,8 +762,8 @@ function serveSends () {
 // Started as a program, not when imported for a quick check.
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   setStatus({ linked: false })
-  seedWritten()
   prune()
+  seedWritten()
   setInterval(prune, DAY).unref()
   serveSends()
   setInterval(heartbeat, HEARTBEAT_MINUTES * MIN).unref()

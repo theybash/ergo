@@ -1,0 +1,39 @@
+/* The agent filter: a quiet word in the header, a sheet of checkboxes. */
+.af-open { flex: none; align-self: center; padding: 6px 2px; min-height: 32px; border: 0; background: none; cursor: pointer;
+  font: 500 14px var(--font-ui); color: var(--text-faint); }
+.af-open:hover { background: none; color: var(--text); }
+.af-open.on { color: var(--accent); }
+.af-open i { font-style: normal; font-size: 12px; margin-left: 4px; vertical-align: super; color: var(--accent); }
+
+.af-scrim { position: fixed; inset: 0; z-index: 90; display: flex; align-items: flex-end; background: rgb(0 0 0 / .35); }
+.af-sheet { width: 100%; max-height: 80vh; display: flex; flex-direction: column; background: #1c1a18; border-radius: 22px 22px 0 0;
+  padding: 10px 0 calc(20px + env(safe-area-inset-bottom, 0px)); font-family: var(--font-ui); }
+.af-grab { width: 36px; height: 5px; border-radius: 3px; background: #3a3633; margin: 0 auto 6px; }
+.af-top { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px 10px; border-bottom: 1px solid #302c29; }
+.af-top b { font: 600 15px var(--font-ui); color: var(--text); }
+.af-top button { padding: 8px 12px; min-height: 36px; border: 0; background: none; cursor: pointer; font: 400 15px var(--font-ui); }
+.af-top button:hover { background: none; }
+.af-clear { color: var(--accent); }
+.af-clear:disabled { color: var(--text-faint); opacity: .5; cursor: default; }
+.af-done { color: var(--text); font-weight: 600 !important; }
+.af-grab, .af-top { flex: none; }
+.af-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.af-icon { display: grid; place-items: center; position: relative; }
+.af-icon i { position: absolute; top: 6px; right: 6px; margin: 0; font-size: 11px; vertical-align: baseline; }
+.af-list { list-style: none; margin: 0; padding: 0 0 0 20px; }
+.af-list li { border-bottom: 1px solid #302c29; }
+.af-list li:last-child { border-bottom: 0; }
+.af-list label { display: flex; align-items: center; gap: 14px; min-height: 48px; padding-right: 20px; cursor: pointer; color: var(--text); font-size: 16px; }
+.af-list input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+.af-box { flex: none; width: 20px; height: 20px; box-sizing: border-box; border: 1.5px solid var(--border-hi); border-radius: 5px; display: grid; place-items: center; }
+.af-list label.on .af-box { background: var(--accent); border-color: var(--accent); }
+.af-list label.on .af-box::after { content: ''; width: 5px; height: 10px; border: solid var(--accent-ink); border-width: 0 2px 2px 0; transform: translateY(-1px) rotate(45deg); }
+.af-list input:focus-visible + .af-box { outline: 2px solid var(--accent); outline-offset: 2px; }
+.af-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.af-none { color: var(--text-faint); font-size: 14px; padding: 16px 20px; margin: 0; }
+
+@media (min-width: 900px) {
+  .af-scrim { align-items: center; justify-content: center; background: rgb(0 0 0 / .25); }
+  .af-sheet { max-width: 420px; border-radius: 18px; }
+  .af-grab { display: none; }
+}

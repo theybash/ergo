@@ -36,6 +36,10 @@ object AssistWays {
 class AskTextActivity : Activity() {
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
+        if (intent.action != Intent.ACTION_PROCESS_TEXT || intent.type != "text/plain") {
+            finish()
+            return
+        }
         val text = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()?.trim()
         if (!text.isNullOrBlank()) {
             AssistWays.open(this, Bundle().apply { putString(AssistService.ARG_QUOTE, text.take(4000)) })
@@ -49,14 +53,24 @@ class AskTextActivity : Activity() {
 class AskShareActivity : Activity() {
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
+        val imageType = intent.type?.startsWith("image/") == true
+        if (intent.action != Intent.ACTION_SEND || (!imageType && intent.type != "text/plain")) {
+            finish()
+            return
+        }
         val args = Bundle()
         val text = listOfNotNull(intent.getStringExtra(Intent.EXTRA_SUBJECT), intent.getStringExtra(Intent.EXTRA_TEXT))
             .joinToString("\n").trim()
         if (text.isNotBlank()) args.putString(AssistService.ARG_QUOTE, text.take(4000))
-        @Suppress("DEPRECATION")
-        val image = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-        if (image != null && intent.type?.startsWith("image/") == true) args.putString(AssistService.ARG_SHARED, image.toString())
-        AssistWays.open(this, args)
+        if (imageType && (intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0) {
+            @Suppress("DEPRECATION")
+            val image = intent.getParcelableExtra<android.os.Parcelable>(Intent.EXTRA_STREAM) as? Uri
+            val authority = image?.authority?.substringAfterLast('@')
+            if (image?.scheme == "content" && authority != null && authority != "$packageName.fileprovider") {
+                args.putString(AssistService.ARG_SHARED, image.toString())
+            }
+        }
+        if (!args.isEmpty) AssistWays.open(this, args)
         finish()
     }
 }

@@ -64,6 +64,43 @@ class OutsideCase(Case):
         got = self.call("get_file", agent=self.assistant["id"], path="pic.bin")
         self.assertEqual(base64.b64decode(got["content_base64"]), b"\xff\x00\xfe")
 
+    def test_reads_remain_bounded_if_the_file_grows_after_the_size_check(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+
+        path = self.dir / "assistant" / "fixture.txt"
+        path.write_text("fixture")
+        with (patch.object(outside, "FILE_MAX", 4),
+              patch.object(outside.os, "fstat", side_effect=[
+                  SimpleNamespace(st_mode=path.stat().st_mode), SimpleNamespace(st_size=1)])):
+            with self.assertRaisesRegex(ValueError, "file over"):
+                self.call("get_file", agent=self.assistant["id"], path=path.name)
+
+    def test_browser_profile_paths_are_private(self):
+        profile = self.dir / "assistant" / ".chrome-profile"
+        profile.mkdir()
+        (profile / "fixture.txt").write_text("fixture")
+        with self.assertRaises(PermissionError):
+            self.call("list_files", agent=self.assistant["id"], path=profile.name)
+        with self.assertRaises(PermissionError):
+            self.call("get_file", agent=self.assistant["id"], path=f"{profile.name}/fixture.txt")
+
+    def test_the_shared_browser_profile_is_private_inside_an_agent_workspace(self):
+        from unittest.mock import patch
+
+        workspace = self.dir / "assistant"
+        runtime = workspace / "var"
+        profile = runtime / "browsers" / "side-personal"
+        profile.mkdir(parents=True)
+        (profile / "fixture").write_text("profile fixture")
+        (workspace / "notes.txt").write_text("normal fixture")
+        with patch.object(outside.config, "VAR", runtime):
+            paths = self.call("list_files", agent=self.assistant["id"])["files"]
+            self.assertEqual([row["path"] for row in paths], ["notes.txt"])
+            with self.assertRaises(PermissionError):
+                self.call("get_file", agent=self.assistant["id"],
+                          path="var/browsers/side-personal/fixture")
+
     def test_a_handoff_answer_comes_back_through_replies(self):
         hid = self.call("handoff", agent=self.assistant["id"], task="Book the table",
                         files=[{"name": "menu.txt", "content": "dal"}])["handoff"]
@@ -116,6 +153,13 @@ class Sessions(OutsideCase):
                          "params": {"clientInfo": {"name": "codex-mcp-client", "version": "1"}}})
         outside.call_tool(me, "send_message", {"agent": self.assistant["id"], "text": "hi"})
         self.assertIn("[From MacBook Claude, Codex,", self.sent[-1][1])
+
+    def test_a_session_id_belongs_to_the_token_that_opened_it(self):
+        me = outside.attach(self.me, None)
+        outside.rpc(me, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertIsNone(outside.attach({"id":"other"}, me["session"])["session"])
+        self.assertIsNone(outside.attach(self.me, "expired-session")["session"])
+        self.assertEqual(outside.attach(self.me, me["session"])["session"], me["session"])
 
     def test_over_http_the_session_id_comes_back(self):
         import http.client

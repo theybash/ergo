@@ -1,4 +1,4 @@
-import { useCallback, useSyncExternalStore } from 'react'
+import { useCallback, useMemo, useSyncExternalStore } from 'react'
 import { subscribe, snapshot, status, refresh as refreshStore } from './fleetStore'
 import { byLastSaid } from './when'
 
@@ -19,15 +19,29 @@ function viewsInUse(agents) {
   return [...seen].sort()
 }
 
+/* A delegate is seen where its parent is ("why does kairos have globex
+ * subagents"). Delegates carry no view tags of their own, and an agent with none shows in every
+ * view, so in the personal view Researcher's delegates stayed while Researcher was hidden, drawn under
+ * whoever came before them. A delegate with no tags takes its parent's. */
+function withParentViews(agents) {
+  const byId = new Map(agents.map((a) => [a.id, a]))
+  return agents.map((a) => {
+    const parent = a.parent && byId.get(a.parent)
+    if (!parent || (a.views && a.views.length) || !(parent.views && parent.views.length)) { return a }
+    return { ...a, views: parent.views }
+  })
+}
+
 export function useFleet({ health = false } = {}) {
   const sub = useCallback((fn) => subscribe(fn, health), [health])
   const snap = useSyncExternalStore(sub, snapshot)
   const { loading, error } = status()
   const refresh = useCallback(() => refreshStore().catch(() => {}), [])
+  const agents = useMemo(() => withParentViews(snap.agents || []), [snap.agents])
 
   return {
     /* The master first, then whoever spoke last, in every list that draws agents. */
-    agents: byLastSaid(snap.agents || []),
+    agents: byLastSaid(agents),
     jobs: snap.jobs || [],
     cords: snap.cords || [],
     health: snap.health || null,

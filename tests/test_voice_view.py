@@ -123,6 +123,17 @@ class ViewOverTheRoutes(test_voice.Routes):
         self.assertNotIn("ledger", self.payload()["instructions"])
         self.assertIsNone(voice.current_view(), "the view must not outlive its request")
 
+    def test_a_body_that_claims_4_gb_is_not_read(self):
+        """9 Nov 2026: Content-Length was trusted, so one request could fill the memory."""
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.putrequest("POST", "/api/voice/judge")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", str(4 << 30))
+        conn.endheaders()
+        conn.send(b'{"kind": "route"}')
+        self.assertEqual(conn.getresponse().status, 400, "answered at once, as an empty body")
+
 
 class PersonaFile(test_voice.Routes):
     """Config edits the front desk's persona. The real file is never touched here."""

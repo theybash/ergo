@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { agentCalls } from './api'
 
 /* An agent's calls with the owner, answered and missed, for its chat log.
@@ -8,22 +8,26 @@ import { agentCalls } from './api'
  * is when a call that rang while the phone was in a pocket can first be seen. A daemon without
  * the route answers 404, and then there are simply no call rows.
  */
+const EMPTY = []
+
 export default function useAgentCalls(id, settledTick = 0) {
-  const [calls, setCalls] = useState([])
+  const [result, setResult] = useState(null)
+  const latest = useRef(0)
 
   const load = useCallback(function () {
     if (!id) { return }
+    const request = ++latest.current
     agentCalls(id).then(
-      function (got) { setCalls((got && got.calls) || []) },
+      function (got) {
+        if (latest.current === request) { setResult({ id, rows: got?.calls || EMPTY }) }
+      },
       function () { /* keep what is on screen */ },
     )
   }, [id])
 
   useEffect(function () {
-    /* oxlint-disable-next-line react/set-state-in-effect -- a new agent must not show the last
-     * one's calls while its own are fetched. */
-    setCalls([])
     load()
+    return function () { latest.current += 1 }
   }, [id, load])
 
   useEffect(function () {
@@ -36,5 +40,5 @@ export default function useAgentCalls(id, settledTick = 0) {
     return function () { document.removeEventListener('visibilitychange', back) }
   }, [load])
 
-  return calls
+  return result?.id === id ? result.rows : EMPTY
 }

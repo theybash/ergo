@@ -1,0 +1,17 @@
+/* Phone diagnosis in Config: quiet rows, one line between each, no fills. */
+.dg { max-width: 640px; }
+.dg-buttons { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: var(--s2); }
+.dg-head { font-size: 15px; font-weight: 500; margin: var(--s3) 0 var(--s1); color: var(--text-dim); }
+.dg-list, .dg-steps { list-style: none; margin: 0; padding: 0; }
+.dg-list > li { border-top: 1px solid var(--border); padding: 12px 0; overflow-wrap: anywhere; }
+.dg-list dl { margin: 8px 0; font-size: 13px; }
+.dg-list dl div { display: flex; justify-content: space-between; gap: 14px; }
+.dg-list dt { color: var(--text-dim); }
+.dg-list dd { margin: 0; font-variant-numeric: tabular-nums; }
+.dg-steps li { display: flex; gap: 8px; flex-wrap: wrap; padding: 6px 0; font-size: 13px; }
+.dg-offset { min-width: 76px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.dg-dim { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.dg details { margin-top: 8px; }
+.dg summary { cursor: pointer; color: var(--text-dim); font-size: 13px; }
+.dg summary:hover { color: var(--accent); }
+.dg-all { margin: var(--s3) 0 var(--s2); }

@@ -41,8 +41,12 @@ object CallAudio {
             val l = AudioManager.OnCommunicationDeviceChangedListener { dev ->
                 last = "changed to " + (dev?.type ?: -1); if (live && dev?.type != wanted(am)) { fixes++; main.postDelayed({ if (live) route(app) }, 150) }
             }
-            am.addOnCommunicationDeviceChangedListener(app.mainExecutor, l)
-            watcher = l
+            try {
+                am.addOnCommunicationDeviceChangedListener(app.mainExecutor, l)
+                watcher = l
+            } catch (e: RuntimeException) {
+                android.util.Log.w("CCCall", "Could not watch the audio route", e)
+            }
         }
         route(app)
         // The page's own audio sets its route as it opens, a moment after the call starts; this
@@ -50,24 +54,28 @@ object CallAudio {
         main.postDelayed({ if (live) route(ctx.applicationContext) }, 2000)
     }
 
-    fun ended(ctx: Context) {
+    fun ended(ctx: Context, immediate: Boolean = false) {
+        val wasLive = live
         live = false
         main.removeCallbacksAndMessages(null)
-        if (Build.VERSION.SDK_INT >= 31) (watcher as? AudioManager.OnCommunicationDeviceChangedListener)?.let {
-            ctx.applicationContext.getSystemService(AudioManager::class.java).removeOnCommunicationDeviceChangedListener(it)
-        }
+        earLock(ctx, false, immediate)
+        val listener = watcher
         watcher = null
-        earLock(ctx, false)
+        if (!wasLive && listener == null) return
         val am = ctx.getSystemService(AudioManager::class.java)
+        if (Build.VERSION.SDK_INT >= 31 && listener is AudioManager.OnCommunicationDeviceChangedListener) {
+            try { am.removeOnCommunicationDeviceChangedListener(listener) } catch (_: RuntimeException) {}
+        }
         try {
             if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice()
             else @Suppress("DEPRECATION") { am.isSpeakerphoneOn = false }
         } catch (_: Throwable) {}
     }
 
-    fun setSpeaker(ctx: Context, on: Boolean) {
+    fun setSpeaker(ctx: Context, on: Boolean, now: Boolean = false) {
         speaker = on
-        if (live) route(ctx.applicationContext)
+        // The native call is not a web call, so it routes at once (        // "There's no speaker and prompt button").
+        if (live || now) route(ctx.applicationContext)
     }
 
     /* What the phone's audio is doing, for the report the Speaker button sends to Creator. */
@@ -123,7 +131,7 @@ object CallAudio {
         earLock(ctx, live && !speaker && !external)
     }
 
-    private fun earLock(ctx: Context, on: Boolean) {
+    private fun earLock(ctx: Context, on: Boolean, immediate: Boolean = false) {
         if (on) {
             if (ear == null) {
                 val pm = ctx.getSystemService(PowerManager::class.java)
@@ -132,7 +140,13 @@ object CallAudio {
             }
             if (ear?.isHeld == false) ear?.acquire(2 * 60 * 60 * 1000L)
         } else {
-            ear?.let { if (it.isHeld) it.release(PowerManager.RELEASE_FLAG_WAIT_FOR_NO_PROXIMITY) }
+            val lock = ear ?: return
+            ear = null
+            try {
+                if (lock.isHeld) lock.release(if (immediate) 0 else PowerManager.RELEASE_FLAG_WAIT_FOR_NO_PROXIMITY)
+            } catch (e: RuntimeException) {
+                android.util.Log.w("CCCall", "Could not release the proximity wake lock", e)
+            }
         }
     }
 }

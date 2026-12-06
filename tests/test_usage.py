@@ -242,8 +242,7 @@ class Budgets(Case):
         self.assertIsNone(got["seven_day"])
 
     def test_the_limits_are_asked_live_and_kept_when_the_ask_fails(self):
-        """30 October 2026: "yours is always stale". Claude and Codex are asked as claude.ai and
-        Codex ask, at most once a minute; a failed ask keeps the last answer, stale once old."""
+        """Keep the last measured limits when a refresh fails."""
         from commandcenter import live_usage
         config.CLAUDE_CREDS.write_text(json.dumps({"claudeAiOauth": {
             "accessToken": "t", "expiresAt": (NINE_AM + 3600) * 1000}}))

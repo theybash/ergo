@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_black"
+    android:clipToOutline="true">
+    <ImageView
+        android:id="@+id/agent_field"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:scaleType="fitXY"
+        android:importantForAccessibility="no" />
+    <LinearLayout
+        android:layout_width="97dp"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:layout_marginLeft="16dp"
+        android:layout_marginTop="13dp">
+        <ImageView
+            android:id="@+id/agent_name"
+            android:layout_width="match_parent"
+            android:layout_height="17dp"
+        android:scaleType="fitCenter" />
+        <ImageView
+            android:id="@+id/agent_status"
+            android:layout_width="match_parent"
+            android:layout_height="15dp"
+        android:scaleType="fitCenter" />
+    </LinearLayout>
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:layout_marginLeft="112dp"
+        android:layout_marginTop="15dp"
+        android:layout_marginRight="14dp"
+        android:layout_marginBottom="10dp">
+        <ImageView
+            android:id="@+id/offer_title"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+        android:scaleType="fitCenter" />
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="46dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+            <ImageView
+                android:id="@+id/offer_yes"
+                android:layout_width="62dp"
+                android:layout_height="35dp"
+                android:background="@drawable/widget_yes"
+        android:scaleType="fitCenter" />
+            <ImageView
+                android:id="@+id/offer_no"
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:paddingLeft="13dp"
+                android:paddingRight="5dp"
+        android:scaleType="fitCenter" />
+        </LinearLayout>
+    </LinearLayout>
+</FrameLayout>

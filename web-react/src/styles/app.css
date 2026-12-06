@@ -300,11 +300,12 @@ main{
 .rail-item:hover{color:var(--text)}
 .rail-item[aria-current="true"]{color:var(--text);font-weight:500}
 .rail-item .count{margin-left:auto;font-family:var(--font-mono);font-size:10.5px;color:var(--needs)}
+.rail-face.asleep{opacity:.45}
 .rail-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .rail-stack{margin-left:auto;display:inline-flex;align-items:center;gap:5px;padding:4px 0 4px 6px;cursor:pointer}
 .rail-stack .count{margin-left:0}
 .rail-item .count + .rail-stack{margin-left:6px}
-.rail-sub .rail-item{padding-left:28px;font-size:12.5px;min-height:34px}
+.rail-sub .rail-item{padding-left:24px;font-size:12.5px;min-height:34px}
 .rail-search{display:block;width:calc(100% - 2 * var(--s2));margin:0 var(--s2) var(--s2);padding:7px 10px;border:1px solid var(--border);border-radius:var(--rm);background:none;color:var(--text);font:13px var(--font-ui)}
 .rail-search:focus{outline:none;border-color:var(--border-hi)}
 .rail-search::placeholder{color:var(--text-faint)}

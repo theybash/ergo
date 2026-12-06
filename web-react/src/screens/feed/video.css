@@ -1,0 +1,20 @@
+/* The feed's video player: quiet controls over the picture, gone while it plays. */
+.vp { position: relative; width: 100%; height: 100%; background: #000; overflow: hidden; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+.vp video { display: block; width: 100%; height: 100%; max-height: 520px; object-fit: contain; background: #000; }
+.fd-media.n2 .vp video, .fd-media.n3 .vp video, .fd-media.n4 .vp video { object-fit: cover; max-height: none; }
+.vp-hold { width: 100%; aspect-ratio: 16 / 9; background: #000; }
+.vp-full { position: fixed; inset: 0; z-index: 2147483000; border-radius: 0; }
+.vp-full video, .vp:fullscreen video { max-height: none; height: 100%; object-fit: contain; }
+.vp-big { position: absolute; left: 50%; top: 50%; width: 60px; height: 60px; margin: -30px 0 0 -30px; display: flex; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 50%; background: rgba(0, 0, 0, 0.55); color: #fff; cursor: pointer; }
+.vp-big svg { width: 28px; height: 28px; margin-left: 3px; }
+.vp-bar { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: center; gap: 10px; padding: 8px 12px calc(8px + env(safe-area-inset-bottom, 0px)); background: rgba(0, 0, 0, 0.45); color: #fff; transition: opacity 0.2s; }
+.vp-quiet .vp-bar { opacity: 0; pointer-events: none; }
+.vp-bar button, .vp-bar .vp-dl { flex: none; display: flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0; border: 0; background: none; color: #fff; cursor: pointer; }
+.vp-bar svg { width: 20px; height: 20px; }
+.vp-time { flex: none; font-size: 12px; font-variant-numeric: tabular-nums; color: rgba(255, 255, 255, 0.85); }
+.vp-bar input[type=range] { flex: 1; min-width: 0; height: 3px; accent-color: #5ad4a8; cursor: pointer; }
+.vp-skip { position: absolute; top: 50%; transform: translateY(-50%); padding: 10px 16px; border-radius: 22px; background: rgba(0, 0, 0, 0.5); color: #fff; font-size: 14px; font-variant-numeric: tabular-nums; pointer-events: none; animation: vp-fade 0.6s ease-out forwards; }
+.vp-skip.back { left: 12%; }
+.vp-skip.fwd { right: 12%; }
+@keyframes vp-fade { 0% { opacity: 0; } 20% { opacity: 1; } 100% { opacity: 0; } }
+.vp-bar .vp-dl svg { width: 20px; height: 20px; }

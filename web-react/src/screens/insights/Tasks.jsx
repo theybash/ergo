@@ -10,14 +10,16 @@
    on a timer. The view hides the cards of agents it hides, the same rule as the fleet. */
 
 import { entered } from './Board'
-import { useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import cc from '../../data/api'
+import { loadText, saveText } from '../../data/drafts'
 import useFleet from '../../data/useFleet'
 import useTasks from '../../data/tasksStore'
 import { pinTask } from '../../data/taskPin'
 import { showsIn } from '../../shell/views'
 import './tasks.css'
 import OpenFile from './OpenFile'
+import Face from '../../primitives/Face'
 
 const REASONS = ['Not mine', 'Already done', 'Too risky', 'Not now']
 
@@ -41,7 +43,7 @@ function Spin() {
 }
 
 function Plan({ steps }) {
-  const [open, setOpen] = useState(true)
+  const [open, setOpen] = useState(false)
   if (!steps || !steps.length) { return null }
   return (
     <div className="tk-plan">
@@ -66,10 +68,8 @@ function Plan({ steps }) {
 }
 
 /* The story of a card so far, oldest first: when it was offered, its plan, and every word he
-   wrote through Prompt and the agent's answer (from user feedback: "I have no idea what this
-   is. ... it records our end-to-end summary"). Folded to one line; a tap opens it. */
-function Story({ task, name }) {
-  const [open, setOpen] = useState(false)
+   wrote through Prompt and the agent's answer. Folded to one line; a tap opens it. */
+function Story({ task, name, open, setOpen }) {
   const thread = task.thread || []
   const rows = [{ at: task.created, who: 'note', text: name + ' offered this' }]
   if (task.plan_state === 'ready') { rows.push({ who: 'note', text: 'The plan came back, ' + task.plan.length + ' steps' }) }
@@ -110,9 +110,16 @@ function Story({ task, name }) {
 }
 
 /* Write to the agent from the card itself. The words go with the card quoted, the same as
-   Prompt in the chat, so the card keeps them and moves on when the agent answers. */
+   Prompt in the chat, so the card keeps them and moves on when the agent answers.
+
+   What he writes is kept as a draft per card until it is sent, as in the chat: Cancel, leaving
+   the app or Android closing the page loses nothing, and the card opens on it next time
+. */
+const draftKey = function (task) { return 'task:' + task.id }
+
 function Reply({ task, name, onDone }) {
-  const [text, setText] = useState('')
+  const [text, setTextState] = useState(function () { return loadText(draftKey(task)) })
+  function setText(words) { setTextState(words); saveText(draftKey(task), words) }
   const [sending, setSending] = useState(false)
   const [error, setError] = useState('')
   async function go(e) {
@@ -141,12 +148,22 @@ function Reply({ task, name, onDone }) {
   )
 }
 
-function Card({ task, agent, onScreen }) {
-  const [writing, setWriting] = useState(false)
+function TaskCard({ task, working, onScreen }) {
+  const [writing, setWriting] = useState(function () { return !!loadText(draftKey(task)) })
   const [busy, setBusy] = useState(null)        // 'yes' or 'plan' while the agent is working
   const [pending, setPending] = useState(false)
   const [said, setSaid] = useState('')
   const name = task.agent_name || task.agent
+  // A tap anywhere on the card opens the back and forth with the agent, when there was one
+  //. Buttons, links and folds inside keep their own taps.
+  const talk = task.state === 'talking' || (task.thread && task.thread.length > 0)
+  const [story, setStory] = useState(false)
+  function tapCard(e) {
+    if (!talk) { return }
+    const hit = e.target.closest('button, a, summary, details, input, textarea, label, ol')
+    if (hit && e.currentTarget.contains(hit)) { return }
+    setStory(function (v) { return !v })
+  }
   const offered = task.state === 'offered' || task.state === 'waiting_remind' || task.state === 'talking'
   const reminding = task.state === 'waiting_remind' || task.remind === 'plan'
 
@@ -182,20 +199,23 @@ function Card({ task, agent, onScreen }) {
     onScreen('chat', '#/a/' + task.agent)
   }
 
+  // A prepared offer (the agent did the work first; Yes approves only its outside step) and a
+  // plain one (Yes starts the work) must look different at a glance (  // "they should also look different, i shouldn't have to pay attention").
+  const prepared = offered && task.proactive && !!(task.prep || task.prep_file)
   const yesBtn = (
-    <button type="button" className="tk-b tk-yes" disabled={pending}
-      onClick={function () { answer('yes') }}>Yes</button>
+    <button type="button" className={'tk-t tk-yes' + (prepared ? ' tk-solid' : '')} disabled={pending}
+      onClick={function () { answer('yes') }}>{prepared ? null : <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"></path></svg>}<span>{prepared ? 'Approve' : offered ? 'Start' : 'Yes'}</span></button>
   )
   const noBtn = (
-    <button type="button" className="tk-b tk-no" disabled={pending}
-      onClick={function () { run(function () { return cc.taskNo(task.id) }) }}>No</button>
+    <button type="button" className="tk-t tk-no" disabled={pending}
+      onClick={function () { run(function () { return cc.taskNo(task.id) }) }}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg><span>No</span></button>
   )
   const planBtn = (
-    <button type="button" className="tk-b" disabled={pending}
-      onClick={function () { answer('plan') }}>Plan</button>
+    <button type="button" className="tk-t" disabled={pending}
+      onClick={function () { answer('plan') }}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"></path></svg><span>Plan</span></button>
   )
   const promptBtn = (
-    <button type="button" className="tk-b" onClick={prompt}>Prompt</button>
+    <button type="button" className="tk-t" onClick={prompt}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"></path></svg><span>Prompt</span></button>
   )
 
   let body = null
@@ -219,9 +239,7 @@ function Card({ task, agent, onScreen }) {
     body = (
       <>
         {planning ? <p className="tk-line"><Spin />Planning...</p> : null}
-        {ready ? <Plan steps={task.plan} /> : null}
         {reminding ? <p className="tk-line">You'll get a reminder when {name} is free</p> : null}
-        {task.state === 'talking' || (task.thread && task.thread.length) ? <Story task={task} name={name} /> : null}
         {writing ? <Reply task={task} name={name} onDone={function () { setWriting(false) }} /> : (
           <div className="tk-acts">
             {yesBtn}
@@ -271,48 +289,69 @@ function Card({ task, agent, onScreen }) {
 
   const faded = task.state === 'done' || (task.state === 'no' && task.why)
 
+  // Drawn like a post in the feed: the face on the left, the words beside it, the plan and
+  // the preparation in one quoted box, and the answers as a row of words with icons.
+  const hasQuote = offered && (task.source || (task.plan && task.plan.length))
   return (
-    <article className={'tk-card' + (faded ? ' tk-faded' : '')}>
-      {offered ? (
-        <button type="button" className="tk-x" aria-label="Take this card off the list"
-          disabled={pending}
-          onClick={function () { run(function () { return cc.taskDismiss(task.id) }) }}>×</button>
-      ) : null}
-      <div className="tk-who">
-        <span className={'dot ' + (agent && agent.state === 'green' ? 'up' : 'sleep')}></span>{name}
+    <article id={'offer-' + task.id} className={'tk-card' + (faded ? ' tk-faded' : '') + (talk ? ' tk-talk' : '') + (prepared ? ' tk-prepared' : '')} onClick={tapCard}>
+      <Face as="button" type="button" className="tk-face" id={task.agent} name={name}
+        onClick={openChat} aria-label={'Open ' + name + "'s chat"} />
+      <div className="tk-body">
+        <p className="tk-who">
+          <b>{name}</b>
+          {task.created ? <span>· {entered(task.created)}</span> : null}
+          {talk && task.thread && task.thread.length ? <span>· {task.thread.length} {task.thread.length === 1 ? 'message' : 'messages'}</span> : null}
+          {working ? <span className="tk-spin" aria-label="working"></span> : null}
+          {offered ? (
+            <button type="button" className="tk-x" aria-label="Take this card off the list" disabled={pending}
+              onClick={function () { run(function () { return cc.taskDismiss(task.id) }) }}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg></button>
+          ) : null}
+        </p>
+        <p className="tk-what">{task.title}</p>
+        {offered && task.deliverable ? <p className="tk-get">{task.deliverable}</p> : null}
+        {hasQuote || prepared ? (
+          <div className={'tk-quote' + (prepared ? ' tk-quote-ready' : '')}>
+            {prepared ? (
+              <div className="tk-ready">
+                <p className="tk-ready-h">Ready</p>
+                {task.prep ? <p className="tk-ready-text">{task.prep}</p> : null}
+                {task.prep_file ? <OpenFile agent={task.agent} name={task.prep_file} /> : null}
+              </div>
+            ) : null}
+            {task.source ? <p className="tk-from"><span>From</span> {task.source}</p> : null}
+            {offered && task.plan && task.plan.length ? <Plan steps={task.plan} /> : null}
+          </div>
+        ) : null}
+        {talk ? <Story task={task} name={name} open={story} setOpen={setStory} /> : null}
+        {body}
+        {said ? <p className="tk-said" role="status">{said}</p> : null}
       </div>
-      <h4 className="tk-what">{task.title}</h4>
-      {offered ? (
-        <>
-          <p className="tk-from">From {task.source}{task.created ? ', offered ' + entered(task.created) : ''}</p>
-          <p className="tk-get">You get: {task.deliverable}</p>
-        </>
-      ) : null}
-      {body}
-      {said ? <p className="tk-said" role="status">{said}</p> : null}
     </article>
   )
 }
+
+const Card = memo(TaskCard)
 
 function Group({ label, tasks, byId, onScreen }) {
   if (!tasks.length) { return null }
   return (
     <div className="tk-group">
-      <h4 className="tk-label">{label}</h4>
+      {label ? <h4 className="tk-label">{label}</h4> : null}
       {tasks.map(function (t) {
-        return <Card key={t.id} task={t} agent={byId.get(t.agent)} onScreen={onScreen} />
+        return <Card key={t.id} task={t} working={!!byId.get(t.agent)?.working} onScreen={onScreen} />
       })}
     </div>
   )
 }
 
-export default function Tasks({ view, onScreen }) {
+export default function Tasks({ view, onScreen, keep, widget }) {
   const store = useTasks()
   const fleet = useFleet()
   const byId = new Map(fleet.agents.map(function (a) { return [a.id, a] }))
   // An agent the console does not know yet shows everywhere, as an untagged agent does.
   const mine = store.list.filter(function (t) {
-    if (t.agent === 'owner') { return false }
+    if (widget?.page === 'offers' && t.id === widget.id) { return true }
+    if (t.agent === 'owner' || (keep && !keep(t.agent))) { return false }
     const a = byId.get(t.agent)
     return !a || showsIn(a, view)
   })
@@ -322,17 +361,26 @@ export default function Tasks({ view, onScreen }) {
   // What an agent is doing or finished lives on the board above, "Who is doing what".
   const no = mine.filter(function (t) { return t.state === 'no' })
 
+  const openedWidget = useRef(null)
+  useEffect(function () {
+    if (widget?.page !== 'offers' || openedWidget.current === widget) { return }
+    const card = document.getElementById('offer-' + widget.id)
+    if (card) {
+      openedWidget.current = widget
+      card.scrollIntoView({ block: 'center' })
+      card.tabIndex = -1
+      card.focus({ preventScroll: true })
+    }
+  }, [widget, store.list])
+
   // No live offer, no section: an empty one eats the first fold. The
   // ones he said no to alone do not bring it back.
   if (!store.error && !waiting.length && !talking.length) return null
 
   return (
-    <section className="section tk" aria-labelledby="tasks-h">
-      <div className="section-head">
-        <h3 id="tasks-h">Agents offered</h3>
-      </div>
+    <section className="section tk" aria-label="Offers">
       {store.error ? <p className="note">The tasks did not load: {store.error}</p> : null}
-      <Group label="Waiting on you" tasks={waiting} byId={byId} onScreen={onScreen} />
+      <Group tasks={waiting} byId={byId} onScreen={onScreen} />
       <Group label="In discussion" tasks={talking} byId={byId} onScreen={onScreen} />
       {/* Offers he turned down pile up, so they fold into one closed section that scrolls
           inside itself. */}

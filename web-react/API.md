@@ -220,7 +220,7 @@ The UI calls `/api/state` on load and on every `agents`, `cords` or `jobs` event
   "battery": { "percent": 100.0, "plugged": true, "minutes_left": null },
   "disks": [ { "mount": "/", "fstype": "ext4", "total_gb": 130.4,
                "used_gb": 41.6, "free_gb": 82.1, "percent": 33.6 } ],
-  "network": { "tailscale_ip": "100.64.0.1", "lan_ip": "192.168.1.20",
+  "network": { "tailscale_ip": "fd7a:115c:a1e0::1", "lan_ip": "192.168.1.20",
                "interfaces": [ { "name": "wlan0", "ip": "192.168.1.20" } ] },
   "sessions": [ { "id": "c1", "user": "lightdm" } ]
 }
@@ -1094,8 +1094,9 @@ files on this laptop. Nothing is fetched.
 ws://<host>/ws/agent/<id>?rows=<n>&cols=<n>&wake=<0|1>
 ```
 
-`WS_PATH` is `^/ws/agent/([a-z0-9-]+)$`. Unknown agent is 404. A request without the upgrade
-headers is 400.
+`WS_PATH` is `^/ws/agent/([a-z0-9-]+)$`. The socket accepts the browser console with a matching
+Origin. Requests with agent identity headers are refused. An unknown agent is 404 and a request
+without the upgrade headers is 400.
 
 | query | meaning |
 |---|---|
@@ -1221,7 +1222,9 @@ There is no way to send a chat message over the socket. A chat message is
 
 ## 5. The event stream
 
-`GET /api/events` is `text/event-stream` and never ends. It opens with the comment `: open` and
+`GET /api/events` is `text/event-stream` and never ends. It requires a same-origin console page
+or a registered local agent. Agents can subscribe to tasks and their own thread events. It opens
+with the comment `: open` and
 sends `: keepalive` every 15 seconds of silence. There is no `id:` field, so there is no
 `Last-Event-ID` replay. `EventSource` reconnects on its own and the UI does nothing on error.
 

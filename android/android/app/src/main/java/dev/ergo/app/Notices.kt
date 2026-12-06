@@ -20,9 +20,10 @@ import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.net.HttpURLConnection
-import java.net.URL
+import java.util.concurrent.TimeUnit
+import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 /* The notices: what the fleet does while the owner is elsewhere, as real notifications, each kind
    on its own channel so he can turn each off on its own.
@@ -51,9 +52,9 @@ class Notices(private val service: CommandService) {
     private val main = Handler(Looper.getMainLooper())
     private val nm = service.getSystemService(NotificationManager::class.java)
     @Volatile private var running = false
-    @Volatile private var conn: HttpURLConnection? = null
-    private var thread: Thread? = null
+    @Volatile private var conn: Call? = null
     private val nap = Object()
+    private var wakeCount = 0
     private var netBack: ConnectivityManager.NetworkCallback? = null
 
     /* What the last digest said. Null until one came. */
@@ -65,11 +66,14 @@ class Notices(private val service: CommandService) {
     fun start() {
         if (running) return
         running = true
-        thread = Thread({ listen() }, "cc-stream").apply { isDaemon = true; start() }
+        Thread({ listen() }, "cc-stream").apply { isDaemon = true; start() }
         try {
             val cm = service.getSystemService(ConnectivityManager::class.java)
             val cb = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) = wake()
+                override fun onAvailable(network: Network) {
+                    Diagnosis.record("network_back")
+                    wake()
+                }
             }
             cm.registerDefaultNetworkCallback(cb)
             netBack = cb
@@ -84,36 +88,53 @@ class Notices(private val service: CommandService) {
             try { service.getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) } catch (_: Throwable) { }
         }
         netBack = null
-        try { conn?.disconnect() } catch (_: Throwable) { }
+        conn?.cancel()
         wake()
     }
 
     /* Cuts a pause between reconnects short: a network came back, or the phone was unlocked. */
     fun wake() {
-        synchronized(nap) { nap.notifyAll() }
+        synchronized(nap) {
+            wakeCount++
+            nap.notifyAll()
+        }
     }
 
     private fun listen() {
         var pause = FIRST_PAUSE_MS
         while (running) {
+            val observedWakes = synchronized(nap) { wakeCount }
+            // Fixed numbers only: 0 end of stream, 1 timeout, 2 transport error, 3 other.
+            var reason = 0
+            var responseStatus = 0
             try {
-                val c = URL(Daemon.events + "?topics=phone").openConnection() as HttpURLConnection
+                Diagnosis.record("stream_attempt")
+                val request = Request.Builder().url(Daemon.events + "?topics=phone").build()
+                val c = streamClient.newCall(request)
                 conn = c
-                c.connectTimeout = CONNECT_MS
-                // Three missed comments and the stream is taken for dead.
-                c.readTimeout = STALL_MS
-                if (c.responseCode !in 200..299) error("the stream answered ${c.responseCode}")
-                pause = FIRST_PAUSE_MS
-                BufferedReader(InputStreamReader(c.inputStream)).use { read(it) }
+                if (!running) { c.cancel(); return }
+                c.execute().use { response ->
+                    responseStatus = response.code
+                    if (!response.isSuccessful) error("the stream answered $responseStatus")
+                    Diagnosis.record("stream_up", mapOf("status" to responseStatus))
+                    Diagnosis.upload()
+                    WidgetData.refresh(service)
+                    pause = FIRST_PAUSE_MS
+                    response.body?.charStream()?.buffered()?.use { read(it) }
+                }
             } catch (e: Throwable) {
+                reason = if (e is java.net.SocketTimeoutException) 1 else if (e is java.io.IOException) 2 else 3
                 if (running) Log.i(TAG, "the stream closed: $e")
             } finally {
-                try { conn?.disconnect() } catch (_: Throwable) { }
+                Diagnosis.record("stream_down", mapOf("reason" to reason, "status" to responseStatus))
                 conn = null
+                main.post { if (running) service.focusOffice(false) }
             }
-            if (!running) break
-            synchronized(nap) { nap.wait(pause) }
-            pause = minOf(pause * 2, LAST_PAUSE_MS)
+            val stayedAsleep = synchronized(nap) {
+                if (running && wakeCount == observedWakes) nap.wait(pause)
+                wakeCount == observedWakes
+            }
+            pause = if (stayedAsleep) minOf(pause * 2, LAST_PAUSE_MS) else FIRST_PAUSE_MS
         }
     }
 
@@ -125,9 +146,22 @@ class Notices(private val service: CommandService) {
             val line = r.readLine() ?: return
             when {
                 line.isEmpty() -> {
+                    // A capture asked for on the console: one fixed event with a random ID, nothing else.
+                    if (event == "widget_tasks") WidgetData.refresh(service)
+                    if (event == "diagnosis" && data.isNotEmpty()) {
+                        val request = try { JSONObject(data.toString()).optString("request") } catch (_: Throwable) { "" }
+                        if (request.matches(Regex("[a-f0-9]{32}"))) Diagnosis.upload(explicit = true)
+                    }
                     if (event == "phone" && data.isNotEmpty()) {
                         val digest = try { JSONObject(data.toString()) } catch (_: Throwable) { null }
-                        if (digest != null) main.post { if (running) saw(digest) }
+                        if (digest != null) {
+                            val received = android.os.SystemClock.elapsedRealtime()
+                            Diagnosis.record("stream_digest")
+                            main.post {
+                                Diagnosis.record("stream_dispatch", mapOf("duration_ms" to android.os.SystemClock.elapsedRealtime() - received))
+                                if (running) saw(digest)
+                            }
+                        }
                     }
                     event = ""
                     data.setLength(0)
@@ -145,6 +179,10 @@ class Notices(private val service: CommandService) {
             sawInbox(d.optJSONArray("briefs") ?: JSONArray())
             Phone.take(service, d.optJSONArray("commands") ?: JSONArray())
             d.optJSONObject("ring")?.let { DeskCall.ring(service, it) }
+            d.optJSONObject("focus")?.let {
+                service.focusOffice(it.optBoolean("at_office"))
+                if (FocusWatch.setRules(service, it)) service.focusRestart()
+            }
         } catch (e: Throwable) {
             Log.w(TAG, "a digest went wrong", e)
         }
@@ -225,6 +263,11 @@ class Notices(private val service: CommandService) {
             if (it.optString("urgency") == "urgent") continue
             now[id] = it
         }
+        val notes = now.filterValues { it.optString("kind") == "note" }
+        ReminderNotes.reconcile(service, notes.keys)
+        for ((id, item) in notes) {
+            if (!ReminderNotes.seen(service, id)) note(id, item)
+        }
         val before = briefs
         briefs = now.keys
         if (before == null) {
@@ -237,7 +280,7 @@ class Notices(private val service: CommandService) {
             return
         }
         for ((id, item) in now) {
-            if (id in before) continue
+            if (id in before || item.optString("kind") == "note") continue
             if (item.optString("kind") == "free") { free(id, item); continue }
             val agent = item.optString("agent").ifBlank { "an agent" }
             val title = if (item.optString("urgency") == "now") "The front desk, now: $agent" else "The front desk: $agent"
@@ -247,7 +290,7 @@ class Notices(private val service: CommandService) {
     }
 
     /* "<agent> is free. Start '...'?" on its own channel, with sound: he asked for a reminder
-       that reaches him, not one that waits for a the front desk call (The owner, 21 October 2026). */
+       that reaches him, not one that waits for a the front desk call. */
     fun free(id: String, item: JSONObject) {
         val agent = item.optString("agent").ifBlank { "an agent" }
         val text = item.optString("text")
@@ -255,12 +298,42 @@ class Notices(private val service: CommandService) {
         post(CHANNEL_FREE, "brief:$id", title, text, "chat:$agent")
     }
 
+    private fun note(id: String, item: JSONObject) {
+        if (nm.getNotificationChannel(CHANNEL_REMINDERS)?.importance == NotificationManager.IMPORTANCE_NONE) return
+        val agent = item.optString("agent")
+        val pin = if (item.optString("task").isNotBlank()) item.optString("text") else ""
+        val screen = Intent(service, NoticeScreen::class.java)
+            .putExtra(FullNotice.EXTRA_TITLE, agent)
+            .putExtra(EXTRA_NAME, item.optString("name"))
+            .putExtra(FullNotice.EXTRA_TEXT, item.optString("text"))
+            .putExtra(FullNotice.EXTRA_KIND, "REMINDER")
+            .putExtra(ReminderNotes.EXTRA_ID, id)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val full = PendingIntent.getActivity(service, ("full:$id").hashCode(), screen,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        // An "agent is done" line comes as fyi: a plain notification, never the reminder card.
+        val loud = item.optString("urgency") != "fyi"
+        val name = item.optString("name").ifBlank { agent }
+        if (post(CHANNEL_REMINDERS, "brief:$id", name, item.optString("text"), "chat:$agent", noteId = id, pin = pin,
+                full = if (loud) full else null)) {
+            ReminderNotes.record(service, id, "posted")
+            // Android turns a full-screen notification into a banner while the screen is on, and
+            // he missed reminders that way. Ergo may draw over other apps,
+            // which lets it open the screen itself, so it does, over whatever he is using.
+            // While he plays a game, a screen of our own would send it to the background, where
+            // Android may kill it (Minecraft restarted, 24 Nov 2026). A window over it does not.
+            if (!loud) return
+            if (ReminderOverlay.fits(service)) ReminderOverlay.show(service, agent, name, item.optString("text"), id)
+            else try { service.startActivity(screen) } catch (_: Throwable) {}
+        }
+    }
+
     /* One notification, unless the owner has turned notifications off. A tap opens the app on
        `go`, the same routes the wheel uses. */
     private fun post(channel: String, tag: String, title: String, text: String, go: String, call: Boolean = false,
-                     once: Boolean = true) {
-        if (!allowed()) return
-        val tap = opener(tag.hashCode(), go)
+                     once: Boolean = true, noteId: String = "", pin: String = "", full: PendingIntent? = null): Boolean {
+        if (!allowed()) return false
+        val tap = opener(tag.hashCode(), go, noteId, pin)
         val build = NotificationCompat.Builder(service, channel)
             .setSmallIcon(R.drawable.ic_note)
             .setContentTitle(title)
@@ -269,19 +342,29 @@ class Notices(private val service: CommandService) {
             .setContentIntent(tap)
             .setAutoCancel(true)
             .setOnlyAlertOnce(once)
+        if (full != null) build.setPriority(NotificationCompat.PRIORITY_HIGH).setFullScreenIntent(full, true)
+        if (noteId.isNotBlank()) {
+            val dismiss = Intent(service, ReminderDismiss::class.java).putExtra(ReminderNotes.EXTRA_ID, noteId)
+            build.setDeleteIntent(PendingIntent.getBroadcast(service, tag.hashCode(), dismiss,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+        }
         // A brief also offers the call, where the front desk says it.
         if (call) build.addAction(0, "Call the front desk", opener((tag + ":call").hashCode(), "voice"))
         val note = build.build()
         try {
             nm.notify(tag, NOTE, note)
+            return true
         } catch (e: SecurityException) {
             Log.i(TAG, "notifications are not allowed: $e")
+            return false
         }
     }
 
-    private fun opener(code: Int, go: String): PendingIntent {
-        val open = Intent(service, MainActivity::class.java)
-            .putExtra(MainActivity.EXTRA_GO, go)
+    private fun opener(code: Int, go: String, noteId: String = "", pin: String = ""): PendingIntent {
+        val open = Intent(service, ConsoleActivity::class.java)
+            .putExtra(ConsoleActivity.EXTRA_GO, go)
+            .putExtra(ReminderNotes.EXTRA_ID, noteId)
+            .putExtra(ConsoleActivity.EXTRA_PIN, pin)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         return PendingIntent.getActivity(
             service, code, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -302,13 +385,17 @@ class Notices(private val service: CommandService) {
         // does when the daemon restarts. At 150 s a 15:59 alarm reached the phone at 16:00.
         // Waiting less costs nothing: no extra traffic, only a sooner reconnect.
         private const val STALL_MS = 60_000
+        private val streamClient = OkHttpClient.Builder()
+            .connectTimeout(CONNECT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(STALL_MS.toLong(), TimeUnit.MILLISECONDS)
+            .build()
         private const val FIRST_PAUSE_MS = 2_000L
         private const val LAST_PAUSE_MS = 60_000L
-        private const val NOTE = 7
+        const val NOTE = 7
 
         const val CHANNEL_NEEDS = "needs_you"
         const val CHANNEL_DONE = "done"
-        /* The chime when an agent finishes its turn, picked on Config (The owner, 26 Oct: "do
+        /* The chime when an agent finishes its turn, picked on Config ("do
            kalimba, put option in config"). Android fixes a channel's sound once it has made the
            channel, so each chime is a channel of its own, "turn_<chime>", and the others go. */
         val CHIMES = listOf("kalimba", "marimba", "drop", "bell", "off")
@@ -329,6 +416,17 @@ class Notices(private val service: CommandService) {
         fun turnChannel(ctx: Context) = "turn_" + chime(ctx)
         const val CHANNEL_JOBS = "job_failed"
         const val CHANNEL_DESK = "desk"
+        /* Reminders ring a third tone of their own, unlike the turn chime and the phone's default
+. A channel's sound is
+           fixed when it is made, so the tone came with a new channel, and the old one goes. */
+        /* Reminders open full screen over the lock screen and wait there until he taps OK
+           ("all reminders should come to me in full screen
+           notification, if i am not on screen, screen is closed, let it be there till i come").
+           A full-screen intent needs a high channel, and a channel's importance is fixed when it
+           is made, so the tone moved to a new channel and the older two go. */
+        const val CHANNEL_REMINDERS = "reminders_full"
+        const val EXTRA_NAME = "notice_name"
+        private val OLD_REMINDERS = listOf("reminders", "reminders_tone")
         const val CHANNEL_FREE = "agent_free"
         private const val FREE_LATE_S = 15 * 60
 
@@ -338,6 +436,11 @@ class Notices(private val service: CommandService) {
         fun channels(ctx: Context) {
             val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
             val quiet = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION).build()
+            OLD_REMINDERS.forEach { nm.deleteNotificationChannel(it) }
+            nm.createNotificationChannel(NotificationChannel(CHANNEL_REMINDERS, "Reminders", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "A reminder about one of your tasks, full screen, in its own two-note tone."
+                setSound(android.net.Uri.parse("android.resource://${BuildConfig.APPLICATION_ID}/${R.raw.reminder_tone}"), quiet)
+            })
             fun make(id: String, name: String, importance: Int, about: String) =
                 NotificationChannel(id, name, importance).apply {
                     description = about

@@ -1,5 +1,4 @@
-/* Back after a long time away, the page starts over (from user feedback: the app froze
-   after a long time closed). Android freezes a backgrounded app, and the stream and sockets it held
+/* Back after a long time away, the page starts over. Android freezes a backgrounded app, and the stream and sockets it held
    are dead when it wakes, with nothing to say so: the page shows old content and a tap waits on a
    dead connection forever. A reload makes new ones. The Android app does the same from its side,
    which also covers a page too stuck to run this.
@@ -9,6 +8,7 @@
    the reload waits until the call is over: the call needs none of the page's dead connections,
    only fresh requests and its own audio link. Opening the call on the reloaded page would hold
    the call screen back 2 to 3 seconds. */
+import { diagnosis } from './diagnosis.js'
 
 export const AWAY_MS = 10 * 60 * 1000
 const SETTLE_MS = 800
@@ -23,15 +23,14 @@ let stale = false
 
 function showCover() {
   if (cover) { return }
-  // Until the fresh page draws, the old one would look ready and ignore taps, so a plain cover says what is going on and takes the taps.
+  // Hide the old page and take its taps until the fresh page draws.
   cover = document.createElement('div')
-  cover.textContent = 'Reloading'
-  cover.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;' +
-    'justify-content:center;background:var(--bg,#0f0e0d);color:var(--text-faint,#78716c);font-size:14px'
+  cover.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#0f0e0d'
   document.body.appendChild(cover)
 }
 
 function hold() {
+  diagnosis('page_reload_hold')
   window.clearTimeout(timer)
   timer = 0
   if (cover) { cover.remove(); cover = null }
@@ -47,6 +46,7 @@ function startOver(wait) {
     // A call that started in the meantime keeps the page; it starts over when the call ends.
     if (window.ccCallLive) { hold(); return }
     stale = false
+    diagnosis('page_reload')
     window.location.reload()
   }, wait)
 }

@@ -19,7 +19,7 @@ import java.io.RandomAccessFile
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
-/* One dictaphone recording, written down by OpenAI while he speaks (The owner, 26 Oct: "Make
+/* One dictaphone recording, written down by OpenAI while he speaks ("Make
    openai stream the text").
 
    The mic gives 16-bit sound at 24 kHz, the rate OpenAI's live transcription takes. Each tenth of
@@ -52,8 +52,9 @@ class LiveMemo(
     @Volatile private var up = false
     @Volatile private var broken = false
     @Volatile private var running = true
-    private var openedAt = 0L
+    @Volatile private var openedAt = 0L
     private var audio: AudioRecord? = null
+    private val fileLock = Any()
     private var out: RandomAccessFile? = null
     private var bytes = 0L
 
@@ -78,6 +79,8 @@ class LiveMemo(
         } catch (e: Throwable) {
             Log.w(TAG, "the mic would not start", e)
             rec.release()
+            try { out?.close() } catch (_: Exception) {}
+            out = null
             file.delete()
             return false
         }
@@ -91,7 +94,8 @@ class LiveMemo(
         val buf = ByteArray(CHUNK)
         while (running) {
             val n = rec.read(buf, 0, buf.size)
-            if (n <= 0) continue
+            if (n < 0 || !running) break
+            if (n == 0) continue
             val chunk = buf.copyOf(n)
             var top = 0
             var i = 0
@@ -103,9 +107,13 @@ class LiveMemo(
             val level = (top / 12_000f).coerceIn(0f, 1f)
             if (level > peak) peak = level
             main.post { onLevel(level) }
-            try { out?.write(chunk); bytes += n } catch (_: Throwable) {}
+            synchronized(fileLock) {
+                val recording = out ?: return
+                try { recording.write(chunk); bytes += n } catch (_: Exception) {}
+            }
             synchronized(held) {
-                if (up && !broken) send(chunk) else if (!broken) held += chunk
+                if (!running || broken) return
+                if (up) send(chunk) else held += chunk
             }
         }
     }
@@ -121,13 +129,18 @@ class LiveMemo(
         val url = s.optString("url")
         val protocols = s.optJSONArray("protocols")
         if (url.isBlank() || protocols == null) { broken = true; return }
+        if (!running) return
         val names = (0 until protocols.length()).joinToString(", ") { protocols.optString(it) }
         val req = Request.Builder().url(url).header("Sec-WebSocket-Protocol", names).build()
         client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                openedAt = SystemClock.elapsedRealtime()
-                Log.i(TAG, "the live connection is open")
                 synchronized(held) {
+                    if (!running) {
+                        webSocket.close(1000, null)
+                        return
+                    }
+                    openedAt = SystemClock.elapsedRealtime()
+                    Log.i(TAG, "the live connection is open")
                     ws = webSocket
                     held.forEach { send(it) }
                     held.clear()
@@ -210,18 +223,22 @@ class LiveMemo(
     }
 
     private fun endMic() {
-        running = false
+        synchronized(held) {
+            running = false
+            held.clear()
+        }
         try { audio?.stop() } catch (_: Throwable) {}
         try { audio?.release() } catch (_: Throwable) {}
         audio = null
-        try {
-            out?.let { f ->
-                f.seek(0)
-                f.write(wavHeader(bytes))
-                f.close()
-            }
-        } catch (_: Throwable) {}
-        out = null
+        synchronized(fileLock) {
+            try {
+                out?.use { f ->
+                    f.seek(0)
+                    f.write(wavHeader(bytes))
+                }
+            } catch (_: Exception) {}
+            out = null
+        }
     }
 
     private fun close() {

@@ -21,6 +21,7 @@ stay on this laptop. Nothing here sends them anywhere, and reading them back is 
     GET  /api/phone/commands                                       -> {commands: [...]}
     POST /api/phone/commands/<id>/done    {ok, error?}             -> {ok}
     POST /api/phone/notifications         {items: [...]}           -> {ok, kept}
+    POST /api/phone/fcm-token             {token}                  -> {ok}   (see fcm.py)
     GET  /api/phone/notifications?n=50                             -> {items: [...]}
 """
 
@@ -30,7 +31,7 @@ import threading
 import uuid
 from collections import deque
 
-from . import clock, config
+from . import clock, config, logs, storage
 
 log = logging.getLogger("cc.phone")
 
@@ -90,18 +91,57 @@ def _notes_file():
     return _dir() / "notifications.jsonl"
 
 
-def _load():
+def _read_legacy(path, empty):
     try:
-        got = json.loads(_commands_file().read_text())
-        return got if isinstance(got, list) else []
+        got = json.loads(path.read_text())
+        return got if isinstance(got, type(empty)) else empty
     except (OSError, ValueError):
-        return []
+        return empty
 
 
-def _save(rows):
-    tmp = _commands_file().with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(rows))
-    tmp.replace(_commands_file())
+def _state_file():
+    return _dir() / "state.json"
+
+
+def _state():
+    try:
+        got = json.loads(_state_file().read_text())
+    except FileNotFoundError:
+        # Before the files shared one commit, the daemon kept these separately.
+        return {"commands": _read_legacy(_commands_file(), []),
+                "alarms": _read_legacy(_alarms_file(), {})}
+    except ValueError:
+        got = None
+    if not isinstance(got, dict) or not isinstance(got.get("commands"), list) \
+            or not isinstance(got.get("alarms"), dict):
+        log.error("phone: saved commands and alarms are unreadable")
+        return {"commands": [], "alarms": {}}
+    return got
+
+
+def _load():
+    return _state()["commands"]
+
+
+def _save(rows, alarms=None):
+    if alarms is None:
+        alarms = _alarms()
+    else:
+        now = clock.now()
+        alarms = {k: v for k, v in alarms.items() if now - v.get("due", now) < KEEP_ALARM}
+    storage.write_text(_state_file(), json.dumps({"commands": rows, "alarms": alarms}))
+
+
+def _live(row, now=None):
+    """Still listed for the phone. A cancel it has not fetched stays while its alarm may still be
+    booked there: dropped, the alarm would ring for a task already done."""
+    now = clock.now() if now is None else now
+    if now - row.get("at", 0) < COMMAND_TTL:
+        return True
+    if row.get("kind") != "cancel_alarm" or row.get("state") != "waiting":
+        return False
+    entry = _alarms().get(row.get("alarm")) or {}
+    return max(entry.get("due", 0), entry.get("held_to", 0)) > now - SNOOZE_WINDOW
 
 
 def _clean(value, count):
@@ -195,20 +235,12 @@ def _alarms_file():
 
 
 def _alarms():
-    try:
-        got = json.loads(_alarms_file().read_text())
-        return got if isinstance(got, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return _state()["alarms"]
 
 
 def _save_alarms(rows):
     # An alarm is kept three days past its time: long enough for a snooze, a stop and the check.
-    now = clock.now()
-    rows = {k: v for k, v in rows.items() if now - v.get("due", now) < KEEP_ALARM}
-    tmp = _alarms_file().with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(rows))
-    tmp.replace(_alarms_file())
+    _save(_load(), rows)
 
 
 def _task_for(title, task_id, who, due):
@@ -219,26 +251,44 @@ def _task_for(title, task_id, who, due):
         task = tasks.get(_clean(task_id, 32))
         if not task or task.get("agent") != tasks.OWNER_ID:
             raise ValueError(f"There is no task of his called {task_id}.")
+        # A ticked or dropped task takes its alarms back. An alarm set on it a moment later, from
+        # a nag run or a stale list, would ring for a thing that is done.
+        if task.get("state") not in ("mine", "owed"):
+            raise ValueError(f"The task \"{task.get('title')}\" is closed. Do not set an alarm for it.")
         return task
     try:
-        return tasks.add_mine(title, by=who, due=due)
+        return tasks.add_mine(title, by=who, due=due, brief="Use set_alarm for this task.")
     except KeyError:
-        return tasks.add_mine(title, due=due)
+        return tasks.add_mine(title, due=due, brief="Use set_alarm for this task.")
     except ValueError:
-        same = tasks.find_mine(title)
+        # The open task with this title on the caller's own side, never the other side's.
+        from . import registry, vault
+        rec = registry.get(who) if who else None
+        same = tasks.find_mine(title, vault.side_of(rec) if rec else None)
         if same:
             return same
         raise
 
 
-def alarm(hour, minute, label=None, by=None, task_id=None):
+def alarm(hour, minute, label=None, by=None, task_id=None, no_task=False):
+    # A mode change and an alarm booking cannot pass one another.
+    from . import tasks
+    with tasks._lock:
+        return _alarm(hour, minute, label, by, task_id, no_task)
+
+
+def _alarm(hour, minute, label=None, by=None, task_id=None, no_task=False):
     """Queue an alarm for the phone to set. The Clock app sets it for the next time that hour and
     minute comes round, today or tomorrow, so the phone never has to know the date.
 
     An alarm is linked to a task on his list. With a task_id it is that task; with a label, a task
     with the label, due when it rings, is made for it. The alarm screen shows the task. A bare
     wake-up, with no label and no task_id, has no task: a call every morning at half past six
-    asking whether he woke up would be noise."""
+    asking whether he woke up would be noise.
+
+    no_task rings a labelled alarm with no task, for a meeting (a meeting
+    never goes on his list, it gets one alarm five minutes before). Researcher's 16:20 alarm for a call
+    on 3 November failed because the only way to give it a label made a task."""
     try:
         hour, minute = int(hour), int(minute)
     except (TypeError, ValueError):
@@ -251,6 +301,7 @@ def alarm(hour, minute, label=None, by=None, task_id=None):
     at = clock.now()
     due = _due(hour, minute, at)
     moved = ""
+    own = due
     from . import quiet
     end = quiet.until()
     if end and due < end:
@@ -262,19 +313,44 @@ def alarm(hour, minute, label=None, by=None, task_id=None):
         when = f"{hour:02d}:{minute:02d}"
         due = _due(hour, minute, at)
     who = by if by and by != "desk" else None
-    task = _task_for(label, task_id, who, due) if (label or task_id) else None
+    if no_task and task_id:
+        raise ValueError("Give task_id or no_task, not both.")
+    task = _task_for(label, task_id, who, due) if (label or task_id) and not no_task else None
+    from . import reminders
+    if task and task.get("waits_for"):
+        raise ValueError("This task is waiting for an Owed item.")
+    if task and reminders.blocked(task):
+        raise ValueError("the owner turned alarms off for this task. Use notify_owner instead.")
     row = {"id": uuid.uuid4().hex[:10], "kind": "alarm", "hour": hour, "minute": minute,
            "label": label or (task["title"][:60] if task else ""), "at": at, "state": "waiting",
            "by": by, "task": task["id"] if task else "", "title": task["title"] if task else ""}
     with _lock:
-        rows = [r for r in _load() if clock.now() - r.get("at", 0) < COMMAND_TTL]
-        rows.append(row)
-        _save(rows)
         kept = _alarms()
+        # One alarm per task and time: a second request for the same ring is the first one again
+        # (three taps on a switch booked three 11:00 alarms for one task).
+        if task:
+            same = next((e for e in kept.values() if e.get("task") == task["id"] and e.get("due") == due
+                         and not e.get("cancelled") and not e.get("stopped")
+                         and not e.get("later") and not e.get("booked")), None)
+            if same:
+                return {"ok": True, "id": same["id"], "task": task["id"],
+                        "said": f"An alarm for {when} is already booked for this task." + moved}
+            # A cancelled alarm turned back on is this booking now: the old row goes, so one
+            # alarm shows as one row ("When i disable and enable an
+            # alarm a new one gets created").
+            for e in kept.values():
+                if e.get("task") == task["id"] and e.get("due") == due and e.get("cancelled"):
+                    e["hidden"] = at
+        rows = [r for r in _load() if _live(r)]
+        rows.append(row)
         kept[row["id"]] = {"id": row["id"], "hour": hour, "minute": minute, "label": row["label"],
                            "by": by, "task": row["task"], "title": row["title"], "due": due,
                            "set": at}
-        _save_alarms(kept)
+        if due != own:
+            # Moved for quiet time: if quiet ends early, it comes back toward this time.
+            kept[row["id"]]["quiet_from"] = own
+            kept[row["id"]]["quiet_end"] = end
+        _save(rows, kept)
     log.info("phone: alarm %s queued for %s", row["id"], when)
     _changed()
     # The check runs CHECK_BEFORE seconds before it is due, or in 20 s for an alarm a minute away.
@@ -299,13 +375,53 @@ def quiet():
     row = {"id": uuid.uuid4().hex[:10], "kind": "quiet", "until": int(end * 1000) if end else 0,
            "at": clock.now(), "state": "waiting"}
     with _lock:
-        rows = [r for r in _load() if clock.now() - r.get("at", 0) < COMMAND_TTL
+        kept = _mark_held(end)
+        rows = [r for r in _load() if _live(r)
                 and not (r.get("kind") == "quiet" and r.get("state") == "waiting")]
         rows.append(row)
-        _save(rows)
+        _save(rows, kept)
+        bound = end or clock.now()
+        # Only when quiet ended before the end it was moved for. At the natural end its ring time
+        # (the next whole minute) is still ahead, and it must ring as booked.
+        late = [dict(e) for e in kept.values() if e.get("quiet_from")
+                and e.get("quiet_end", e.get("due", 0)) > bound and e.get("due", 0) > bound
+                and not (e.get("cancelled") or e.get("stopped") or e.get("booked") or e.get("later"))]
     log.info("phone: quiet %s queued", row["until"] or "off")
     _changed()
+    # Quiet ended early: an alarm the daemon set for the old end rings at the new end, or at its
+    # own time if that is later. Ergo brings forward the ones it held itself.
+    for entry in late:
+        try:
+            cancel(entry["id"])
+            key = _rebook(entry, max(entry["quiet_from"], bound))
+        except ValueError:
+            log.exception("phone: alarm %s did not come back from quiet time", entry["id"])
+            continue
+        with _lock:
+            kept = _alarms()
+            if key in kept and kept[key].get("due", 0) > entry["quiet_from"]:
+                kept[key]["quiet_from"] = entry["quiet_from"]
+                _save_alarms(kept)
     return row
+
+
+def _mark_held(end):
+    """Note on each kept alarm when it rings now that Ergo holds it for quiet time. The kept due
+    is its own time, so an alarm held past it still counts as not rung, and a tick takes it back."""
+    now = clock.now()
+    kept = _alarms()
+    for entry in kept.values():
+        if entry.get("cancelled") or entry.get("stopped") or entry.get("later"):
+            continue
+        due = entry.get("due", 0)
+        bound = end or now
+        if entry.get("held_to", 0) > bound:
+            # Quiet ended early: Ergo brings it forward.
+            entry["held_to"] = max(due, bound)
+        # An alarm Ergo already holds counts by its held time: quiet made longer moves it too.
+        if end and now <= max(due, entry.get("held_to", 0)) < end:
+            entry["held_to"] = end
+    return kept
 
 
 # -- after it rings: the prompt box, and the check half an hour after Stop -------
@@ -365,7 +481,7 @@ def stopped(alarm_id):
 
 
 def ticked(alarm_id):
-    """He pressed Done (The owner, 28 October 2026: "In alarm give me option of done"). The alarm's
+    """He pressed Done. The alarm's
     task is ticked as his own act, so its owner is told, its other alarms are taken back and its
     nags end. The alarm counts as stopped and checked, so nobody asks him about it again."""
     from . import tasks
@@ -375,10 +491,20 @@ def ticked(alarm_id):
         entry = kept.get(key)
         if not entry:
             raise ValueError("That alarm is not known here any more.")
-        if not entry.get("task"):
-            raise ValueError("This alarm has no task to tick.")
         entry["stopped"] = entry["checked"] = clock.now()
+        entry["done"] = clock.now()
         _save_alarms(kept)
+    if not entry.get("task"):
+        # Done tells agent. Every alarm gets done. An alarm with no
+        # task has nothing to tick, so Done tells the agent that set it, and the ring ends.
+        from . import broker, registry
+        who = entry.get("by")
+        at = f"{entry.get('hour', 0):02d}:{entry.get('minute', 0):02d}"
+        if who and registry.get(who):
+            broker.send(who, f"[Alarm done] the owner pressed Done on your {at} alarm: "
+                             f"\"{entry.get('label') or 'Alarm'}\". Treat it as done.")
+        log.info("phone: alarm %s done, no task, told %s", key, who)
+        return {"ok": True, "said": f"Told {who or 'nobody'}: done"}
     task = tasks.get(entry["task"])
     if not task:
         raise ValueError("The alarm's task is gone.")
@@ -390,11 +516,14 @@ def ticked(alarm_id):
 def rang_near(task_id, at, window, set_after=0):
     """An alarm of this task, not taken back, due within `window` seconds of `at` and set after
     `set_after`, or None."""
+    def distance(entry):
+        return abs(max(entry.get("due", 0), entry.get("held_to", 0)) - at)
+
     with _lock:
         rows = [a for a in _alarms().values() if a.get("task") == task_id
-                and not a.get("cancelled") and abs(a.get("due", 0) - at) <= window
+                and not a.get("cancelled") and distance(a) <= window
                 and a.get("set", 0) > set_after]
-    return min(rows, key=lambda a: abs(a.get("due", 0) - at)) if rows else None
+    return min(rows, key=distance, default=None)
 
 
 def _arm(key, wait):
@@ -455,8 +584,8 @@ SNOOZE_WINDOW = 3600
 
 def _open(entry, now):
     """Booked on the phone and not finished: not stopped, not taken back, not long past."""
-    return not entry.get("stopped") and not entry.get("cancelled") \
-        and entry.get("due", 0) > now - SNOOZE_WINDOW
+    return not entry.get("stopped") and not entry.get("cancelled") and not entry.get("booked") \
+        and max(entry.get("due", 0), entry.get("held_to", 0)) > now - SNOOZE_WINDOW
 
 
 def open_alarms(task_id):
@@ -467,21 +596,50 @@ def open_alarms(task_id):
     return sorted(rows, key=lambda a: a.get("due", 0))
 
 
+def alarm_side(entry):
+    from . import registry, tasks, vault
+    task = tasks.get(entry["task"]) if entry.get("task") else None
+    if task:
+        return task.get("side") or "personal"
+    owner = registry.get(entry["by"]) if entry.get("by") else None
+    return vault.side_of(owner) if owner else None
+
+
+def wall(caller, alarm_id):
+    """Keep the task's side or the booking agent's side. Bare alarms are shared."""
+    from . import vault
+    with _lock:
+        entry = dict(_alarms().get(_base(alarm_id)) or {})
+    vault.wall(caller, side=alarm_side(entry))
+
+
 def cancel(alarm_id):
     """Take an alarm back. The phone gets a cancel_alarm command: Ergo unbooks it and any snooze
     of it. An alarm command the phone has not fetched yet is never handed out."""
+    from . import tasks
+    with tasks._lock:
+        return _cancel(alarm_id)
+
+
+def _cancel(alarm_id):
     key = _base(alarm_id)
     with _lock:
         kept = _alarms()
         entry = kept.get(key)
+        while entry and entry.get("replacement"):
+            key = entry["replacement"]
+            entry = kept.get(key)
         if not entry:
             raise ValueError("That alarm is not known here any more.")
         when = f"{entry['hour']:02d}:{entry['minute']:02d}"
         if entry.get("cancelled"):
             return {"ok": True, "cancelled": [key], "said": f"The {when} alarm was already cancelled."}
         entry["cancelled"] = clock.now()
-        _save_alarms(kept)
-        rows = [r for r in _load() if clock.now() - r.get("at", 0) < COMMAND_TTL]
+        if entry.get("later"):
+            # Held for a later day: the phone never had it, so there is nothing to tell it.
+            _save_alarms(kept)
+            return {"ok": True, "cancelled": [key], "said": f"The {when} alarm is cancelled."}
+        rows = [r for r in _load() if _live(r)]
         for r in rows:
             # Not fetched yet: it never reaches the phone, and its check says nothing.
             if r.get("id") == key and r.get("state") == "waiting":
@@ -489,7 +647,7 @@ def cancel(alarm_id):
         # Sent anyway: the phone may hold the alarm without having said so yet.
         rows.append({"id": uuid.uuid4().hex[:10], "kind": "cancel_alarm", "alarm": key,
                      "at": clock.now(), "state": "waiting"})
-        _save(rows)
+        _save(rows, kept)
     log.info("phone: alarm %s cancelled", key)
     _changed()
     return {"ok": True, "cancelled": [key], "said": f"The {when} alarm is cancelled."}
@@ -508,32 +666,184 @@ def cancel_for_task(task_id, keep_due=None):
     return {"ok": True, "cancelled": gone, "said": said}
 
 
+def alarm_listing():
+    """Booked alarms and recent outcomes for the console."""
+    from . import registry, tasks
+    now = clock.now()
+    with _lock:
+        alarms = [dict(a) for a in _alarms().values()]
+    rows = []
+    for a in alarms:
+        # hidden: swiped off his list, or a cancelled alarm he turned back on (see _alarm).
+        if a.get("booked") or a.get("hidden") or a.get("due", 0) < now - KEEP_ALARM:
+            continue
+        task = tasks.get(a.get("task")) if a.get("task") else None
+        rec = registry.get(a.get("by")) if a.get("by") else None
+        state = ("cancelled" if a.get("cancelled") else "stopped" if a.get("stopped")
+                 else "upcoming" if a.get("due", 0) > now else "rang")
+        rows.append({**a, "kind": "alarm", "state": state,
+                     "agent_name": (rec or {}).get("name") or a.get("by") or "Ergo",
+                     "title": (task or {}).get("title") or a.get("title", ""),
+                     "alarms_off": bool((task or {}).get("alarms_off")),
+                     "task_open": (task or {}).get("state") in ("mine", "owed")})
+    from . import reminders
+    rows.extend(reminders.listing())
+    return {"items": sorted(rows, key=lambda a: (a["state"] != "upcoming",
+                            a.get("due", 0) if a["state"] == "upcoming" else -a.get("due", 0)))}
+
+
+def forget(alarm_id):
+    """Swipe a cancelled or finished alarm off his list. One still to ring must be cancelled first."""
+    key = _clean(alarm_id, 200)
+    with _lock:
+        kept = _alarms()
+        entry = kept.get(key)
+        if not entry:
+            raise ValueError("There is no such alarm.")
+        if not entry.get("cancelled") and not entry.get("stopped") and entry.get("due", 0) > clock.now():
+            raise ValueError("That alarm is still on. Turn it off first.")
+        entry["hidden"] = clock.now()
+        _save_alarms(kept)
+    _changed()
+    return {"ok": True, "id": key}
+
+
+def silence_task_alarms(task_id):
+    """His task stays open, with ordinary notifications instead of ringing alarms."""
+    from . import reminders
+    booked = [a["id"] for a in open_alarms(task_id)]
+    reminders.set_mode(task_id, "note")
+    return {"ok": True, "cancelled": booked, "said": "This task uses notifications."}
+
+
 def on_task(event, payload):
-    """A task ticked or dropped needs no alarm; a task moved keeps only one at its new time.
-    Without this he was woken for things already done."""
+    """A task ticked or dropped needs no alarm. A task moved takes its alarms with it: each one
+    rings the same time before or after the new due time as it did before the old one. Without
+    this he was woken for things already done, and a moved task lost
+    its alarm (his top complaint about reminders, 5 November 2026)."""
     payload = payload or {}
     task = payload.get("task") or {}
     what = payload.get("event")
     if not task.get("id") or what not in ("ticked", "dismissed", "moved"):
         return
     try:
-        cancel_for_task(task["id"], task.get("due") if what == "moved" else None)
+        if what in ("ticked", "dismissed"):
+            from . import reminders
+            reminders.close_task(task["id"])
+        if what == "moved" and payload.get("from") and task.get("due"):
+            shift_for_task(task["id"], task["due"] - payload["from"])
+        else:
+            cancel_for_task(task["id"], task.get("due") if what == "moved" else None)
     except Exception:
-        log.exception("phone: cancelling the alarms of task %s failed", task["id"])
+        log.exception("phone: the alarms of task %s did not follow it", task["id"])
+
+
+# An alarm moved more than this far ahead waits, and goes to the phone this long before it
+# rings: the phone books an alarm by hour and minute only, so it must be inside the next day.
+LATER_LEAD = 3600
+
+
+def shift_for_task(task_id, shift):
+    """Move every open alarm of this task by `shift` seconds, held ones for a later day too."""
+    if not shift:
+        return {"ok": True, "moved": []}
+    moved = []
+    for entry in open_alarms(_clean(task_id, 32)):
+        cancel(entry["id"])
+        due = entry.get("quiet_from") or entry["due"]
+        moved.append(_rebook(entry, due + shift))
+    return {"ok": True, "moved": moved}
+
+
+def _rebook(entry, due):
+    """Book the alarm again for `due`: now if it is inside a day, else held as a later alarm."""
+    import datetime
+    now = clock.now()
+    due = max(due, now + 60)
+    at = datetime.datetime.fromtimestamp(due)
+    if due - now < 86400 - LATER_LEAD:
+        return alarm(at.hour, at.minute, label=entry.get("label"), by=entry.get("by"),
+                     task_id=entry.get("task") or None,
+                     no_task=not entry.get("task"))["id"]
+    key = uuid.uuid4().hex[:10]
+    with _lock:
+        kept = _alarms()
+        kept[key] = {"id": key, "hour": at.hour, "minute": at.minute, "label": entry.get("label"),
+                     "by": entry.get("by"), "task": entry.get("task"), "title": entry.get("title"),
+                     "due": due, "set": now, "later": True}
+        _save_alarms(kept)
+    _arm_later(key, due - now - LATER_LEAD)
+    log.info("phone: alarm %s held until a day before it rings", key)
+    return key
+
+
+def _arm_later(key, wait):
+    timer = threading.Timer(max(1.0, wait), _book_later, args=(key,))
+    timer.daemon = True
+    timer.start()
+
+
+def _book_later(key):
+    """A held alarm's day has come: send it to the phone, unless its task moved or closed."""
+    from . import tasks, reminders
+    # A mode change or removal cannot race the handoff to the phone.
+    with tasks._lock:
+        with _lock:
+            entry = dict(_alarms().get(key) or {})
+        if not entry or not entry.get("later") or entry.get("cancelled") or entry.get("booked"):
+            return None
+        task = tasks.get(entry["task"]) if entry.get("task") else None
+        if entry.get("task") and (not task or task.get("state") not in ("mine", "owed")
+                                  or reminders.blocked(task)):
+            return None
+        replacement = _rebook(entry, entry["due"])
+        with _lock:
+            kept = _alarms()
+            kept[key]["booked"] = clock.now()
+            kept[key]["replacement"] = replacement
+            _save_alarms(kept)
+        _changed()
+        return replacement
 
 
 def start():
-    """At daemon start: listen to the tasks, so a finished task takes its alarms back."""
+    """At daemon start: listen to the tasks, so a finished task takes its alarms back, and arm
+    the alarms held for a later day."""
     from . import tasks
     tasks.on_change(on_task)
+    now = clock.now()
+    # A task can be closed on disk before its listener gets to take the alarm back.
+    with tasks._lock:
+        with _lock:
+            linked = {e["task"] for e in _alarms().values() if e.get("task") and _open(e, now)}
+        for task_id in linked:
+            task = tasks.get(task_id)
+            if not task or task["state"] not in ("mine", "owed"):
+                cancel_for_task(task_id)
     rearm()
+    with _lock:
+        later = [(k, e["due"]) for k, e in _alarms().items()
+                 if e.get("later") and not e.get("cancelled") and not e.get("booked")]
+    for key, due in later:
+        _arm_later(key, due - now - LATER_LEAD)
+    # The check that an alarm reached the phone lives on a timer in memory. After a restart, an
+    # alarm queued before it had no check, and if the phone never took it nobody was told.
+    with _lock:
+        waiting = [r for r in _load() if r.get("kind") == "alarm" and r.get("state") == "waiting"]
+    for row in waiting:
+        due = _due(row["hour"], row["minute"], row.get("at", 0))
+        # Its time passed while the daemon was down: a report now would ring him to say an
+        # alarm hours ago will not ring. rearm() drops missed checks the same way.
+        if due < now:
+            continue
+        _arm_check(row["id"], max(20.0, due - now - CHECK_BEFORE))
 
 
 # -- float ---------------------------------------------------------------------
 
 def float_agent(agent):
     """Float this agent's face over every app on the phone, as the Float button does. The agent
-    asks for it with float_me (The owner, 31 October 2026: "Do agents have a tool to become
+    asks for it with float_me ("Do agents have a tool to become
     bubble?" ... "Yeah, both": when he asks, and on their own)."""
     from . import registry
     rec = registry.get(agent) if agent else None
@@ -543,7 +853,7 @@ def float_agent(agent):
            "name": _clean(rec.get("name") or agent, 80), "at": clock.now(), "state": "waiting"}
     with _lock:
         # One waiting float per agent is enough.
-        rows = [r for r in _load() if clock.now() - r.get("at", 0) < COMMAND_TTL
+        rows = [r for r in _load() if _live(r)
                 and not (r.get("kind") == "float" and r.get("agent") == agent and r.get("state") == "waiting")]
         rows.append(row)
         _save(rows)
@@ -561,7 +871,7 @@ def notice(title, text):
     row = {"id": uuid.uuid4().hex[:10], "kind": "notice", "title": _clean(title, 80),
            "text": _clean(text, 400), "at": clock.now(), "state": "waiting"}
     with _lock:
-        rows = [r for r in _load() if clock.now() - r.get("at", 0) < COMMAND_TTL]
+        rows = [r for r in _load() if _live(r)]
         rows.append(row)
         _save(rows)
     log.info("phone: notice %s queued", row["id"])
@@ -574,7 +884,7 @@ def commands():
     with _lock:
         now = clock.now()
         rows = _load()
-        live = [r for r in rows if now - r.get("at", 0) < COMMAND_TTL]
+        live = [r for r in rows if _live(r, now)]
         if len(live) != len(rows):
             _save(live)
         return {"commands": [r for r in live if r.get("state") == "waiting"]}
@@ -593,6 +903,8 @@ def done(command_id, body):
         rows = _load()
         for r in rows:
             if r.get("id") == command_id:
+                if r.get("state") in ("done", "failed") or (held and r.get("state") == "held"):
+                    return {"ok": True}
                 r["state"] = "held" if held else "done" if ok else "failed"
                 r["error"] = _clean(body.get("error"), 200) if not ok else ""
                 r["finished"] = clock.now()
@@ -623,7 +935,7 @@ def _prime():
     if _seen:
         return
     try:
-        lines = _notes_file().read_text().splitlines()[-SEEN:]
+        lines = _notes_file().read_text(encoding="utf-8", errors="replace").splitlines()[-SEEN:]
     except OSError:
         return
     for line in lines:
@@ -653,7 +965,7 @@ def keep(body):
     now = clock.now()
     with _lock:
         _prime()
-        lines = []
+        pending = {}
         for it in items[:200]:
             if not isinstance(it, dict):
                 continue
@@ -661,7 +973,7 @@ def keep(body):
             posted = it.get("posted")
             key = _clean(it.get("key"), 200) or f"{pkg}:{posted}:{_clean(it.get('title'), 40)}"
             key = f"{key}:{posted}"
-            if key in _seen_set:
+            if key in _seen_set or key in pending:
                 continue
             row = {"key": key, "package": pkg, "app": _clean(it.get("app"), 80),
                    "title": _clean(it.get("title"), TITLE_CHARS),
@@ -671,12 +983,18 @@ def keep(body):
                 row["conversation"] = _clean(it.get("conversation"), TITLE_CHARS)
             if not (row["title"] or row["text"]):
                 continue
-            lines.append(json.dumps(row, ensure_ascii=False))
-            _remember(key)
-            kept += 1
-        if lines:
-            with _notes_file().open("a", encoding="utf-8") as f:
-                f.write("\n".join(lines) + "\n")
+            pending[key] = json.dumps(row, ensure_ascii=False)
+        if pending:
+            try:
+                logs.append_row(_notes_file(), "\n".join(pending.values()))
+            except OSError:
+                # A partial append may have saved some rows. Read them from disk on retry.
+                _seen.clear()
+                _seen_set.clear()
+                raise
+            for key in pending:
+                _remember(key)
+            kept = len(pending)
     if kept:
         # The count only. The words are other people's and the log is not the place for them.
         log.info("phone: %d notifications kept", kept)
@@ -686,7 +1004,7 @@ def keep(body):
 def recent(count=50):
     """The newest notifications kept, newest last."""
     try:
-        lines = _notes_file().read_text(encoding="utf-8").splitlines()
+        lines = _notes_file().read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return {"items": []}
     out = []

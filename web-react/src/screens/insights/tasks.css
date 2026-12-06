@@ -1,37 +1,58 @@
 /* The task cards on Insights. Prefixed .tk- so nothing here meets app.css.
    Quiet chrome: one mint fill for Yes, a rose outline for No, everything else neutral. */
 
-.section.tk { margin-top: var(--s2); margin-bottom: var(--s5); }
-.tk-group { display: grid; gap: var(--s2); grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); margin-bottom: var(--s3); }
-.tk-label {
-  grid-column: 1 / -1; margin: var(--s1) 0 0;
-  font-family: var(--font-mono); font-size: 11px; font-weight: 400; letter-spacing: .12em;
-  text-transform: uppercase; color: var(--text-faint);
-}
+.section.tk { margin: 0 -16px var(--s4); }
+/* An offer is drawn like a post in the feed (feed.css): a face on the left, the words beside it,
+   a thin line between posts, one quoted box, and a row of answers as words with icons. */
+.tk-group { display: block; max-width: 620px; }
+.tk-label { margin: 14px 16px 2px; font: 400 13px var(--font-ui); color: var(--text-faint); }
 
-.tk-card {
-  position: relative; min-width: 0;
-  background: var(--surface); border: 1px solid var(--border); border-radius: var(--rb);
-  padding: var(--s3);
-}
+.tk-card { position: relative; display: flex; gap: 12px; padding: 16px 16px 8px; border-bottom: 1px solid var(--border); }
+.tk-card.tk-talk { cursor: pointer; }
 .tk-faded { opacity: .55; }
-
-.tk-who { display: flex; align-items: center; gap: var(--s1); font-size: 13px; color: var(--text-dim); padding-right: 28px; }
-.tk-who .dot { width: 7px; height: 7px; }
-.tk-what { margin: var(--s1) 0 6px; font-family: var(--font-ui); font-size: 16px; font-weight: 500; line-height: 1.35; }
-.tk-from { margin: 0; font-size: 13px; line-height: 1.45; color: var(--text-faint); }
-.tk-get { margin: 4px 0 0; font-size: 13px; line-height: 1.45; color: var(--text-dim); }
-
-/* The x in the corner. Small and faint, so it reads as a way out and not an action. */
-.tk-x {
-  position: absolute; top: 10px; right: 10px; width: 28px; height: 28px;
-  display: grid; place-items: center; border: 0; background: none; border-radius: var(--r);
-  color: var(--text-faint); font-size: 17px; line-height: 1; cursor: pointer;
+#screen-insights .tk-face {
+  flex: none; width: 40px; height: 40px; min-height: 0; padding: 0; border-radius: 50%;
+  display: grid; place-items: center; font: 600 16px var(--font-ui); color: #0b0a09;
 }
-.tk-x:hover { color: var(--text); }
-.tk-x-inline { position: static; flex: 0 0 auto; }
+.tk-body { flex: 1; min-width: 0; }
+.tk-who { display: flex; gap: 6px; align-items: center; margin: 0; font-size: 15px; white-space: nowrap; overflow: hidden; }
+.tk-who b { font-weight: 600; color: var(--text); }
+.tk-who span { color: var(--text-faint); font-size: 14px; }
+.tk-what { margin: 4px 0 0; font-size: 16px; font-weight: 500; line-height: 1.4; color: var(--text); overflow-wrap: anywhere; }
+.tk-get { margin: 4px 0 0; font-size: 14px; line-height: 1.5; color: var(--text-dim); overflow-wrap: anywhere; }
 
-.tk-acts { display: flex; align-items: center; gap: var(--s1); margin-top: 14px; }
+/* The quoted box, the same as a link card in the feed. */
+.tk-quote { margin-top: 12px; border: 1px solid var(--border); border-radius: 16px; padding: 12px 16px; display: grid; gap: 8px; }
+.tk-from { margin: 0; font-size: 13px; line-height: 1.5; color: var(--text-dim); overflow-wrap: anywhere; }
+.tk-from span { color: var(--text-faint); }
+.tk-quote .tk-plan { margin: 0; }
+.tk-prep summary { cursor: pointer; font-size: 14px; color: var(--accent); list-style: none; }
+.tk-prep summary::-webkit-details-marker { display: none; }
+.tk-prep summary::after { content: ' ›'; }
+.tk-prep[open] summary::after { content: ''; }
+.tk-prep p { margin: 8px 0 0; font-size: 14px; line-height: 1.5; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+#screen-insights .tk-x {
+  margin-left: auto; flex: none; width: 28px; height: 28px; min-height: 0; padding: 0;
+  display: grid; place-items: center; background: none; color: var(--text-faint);
+}
+#screen-insights .tk-x svg { width: 16px; height: 16px; }
+#screen-insights .tk-x:hover { color: var(--text); background: none; }
+#screen-insights .tk-x-inline { position: static; margin-left: 0; }
+
+/* The answers: words with icons, spread like the feed's action row. Yes mint, No rose. */
+.tk-acts { display: flex; align-items: center; gap: 24px; margin-top: 12px; }
+#screen-insights .tk-t {
+  display: flex; gap: 6px; align-items: center; min-height: 0; padding: 8px 0; border: 0; background: none;
+  font: 500 14px var(--font-ui); color: var(--text-dim); cursor: pointer;
+}
+#screen-insights .tk-t svg { width: 16px; height: 16px; }
+#screen-insights .tk-t:hover { color: var(--text); background: none; }
+#screen-insights .tk-t[disabled] { opacity: .5; cursor: default; }
+#screen-insights .tk-t.tk-yes { color: var(--accent); }
+#screen-insights .tk-t.tk-no { color: var(--text-dim); }
+
+/* Boxed buttons stay for the reply box and the busy choice. */
 .tk-b {
   flex: 1 1 0; min-width: 0; height: 42px; padding: 0 10px; border-radius: 12px;
   border: 1px solid var(--border); background: none; color: var(--text);
@@ -39,10 +60,7 @@
 }
 .tk-b:hover { border-color: var(--border-hi); }
 .tk-b[disabled] { opacity: .55; cursor: default; }
-.tk-yes { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
-.tk-yes:hover { filter: brightness(1.07); border-color: var(--accent); }
-.tk-no { border-color: color-mix(in srgb, var(--needs) 60%, var(--border)); color: var(--needs); }
-.tk-no:hover { border-color: var(--needs); }
+.tk-b.tk-yes { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 
 .tk-line { display: flex; align-items: center; gap: var(--s1); margin: var(--s2) 0 0; font-size: 13px; color: var(--text-dim); }
 .tk-ok { color: var(--accent); }
@@ -111,3 +129,26 @@
 .tk-reply-box { width: 100%; box-sizing: border-box; min-height: 64px; padding: 8px 12px; border: 1px solid var(--border-hi); border-radius: 12px; background: var(--surface); color: var(--text); font: 15px/1.45 var(--font-ui); resize: vertical; }
 .tk-reply-box:focus { outline: none; border-color: var(--text-faint); }
 .tk-open-chat { display: block; margin-top: 8px; padding: 4px 0; background: none; border: 0; color: var(--text-faint); font: 13px var(--font-ui); cursor: pointer; }
+/* A note in the thread ("Researcher offered this") is one faint line, not a box. */
+#screen-insights .tk-story .tk-said.note {
+  display: flex; gap: 8px; align-items: baseline; justify-content: flex-start;
+  border: 0; background: none; padding: 2px 0; margin: 0; text-align: left; font-size: 13px;
+}
+#screen-insights .tk-story .tk-said.note .tk-said-who { order: 2; color: var(--text-faint); }
+
+/* A prepared offer (unslop pass, 5 November 2026). One box, not two: the work the agent already
+   did sits first on a raised surface, then a hairline, then where it came from and the plan. The
+   only accent on the card is the solid Approve. A plain offer keeps an empty outline and a Start
+   in words, so the two read apart without a second colour. */
+.tk-quote-ready { background: var(--surface); border-color: var(--border-hi); }
+.tk-ready { padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+.tk-ready-h { margin: 0 0 4px; font: 500 13px var(--font-ui); color: var(--text-dim); }
+.tk-ready-text { margin: 0; font-size: 14px; line-height: 1.5; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+#screen-insights .tk-t.tk-solid {
+  height: 36px; padding: 0 16px; border-radius: 10px;
+  background: var(--accent); color: var(--accent-ink); transition: filter .15s ease-out;
+}
+#screen-insights .tk-t.tk-solid:hover { background: var(--accent); color: var(--accent-ink); filter: brightness(1.06); }
+#screen-insights .tk-t.tk-solid:active { transform: scale(.98); }
+#screen-insights .tk-plan-toggle { min-height: 0; padding: 4px 0; background: none; color: var(--text-dim); font: 400 13px var(--font-ui); }
+#screen-insights .tk-plan-toggle:hover { background: none; color: var(--text); }

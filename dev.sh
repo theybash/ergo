@@ -3,10 +3,8 @@
 #
 #   ./dev.sh start | stop | restart | log
 #
-# PLATFORM_WEB chooses the frontend and nothing else does. Unset it for the old console, or
-#   PLATFORM_WEB=web-react/dist ./dev.sh restart
-# for the React one. The variable is inherited by run.py, and var/secrets.env can hold it too, so
-# going back is the same command without the prefix.
+# The bundled React console is the default. Set PLATFORM_WEB=web to select the legacy console
+# when starting or restarting. var/secrets.env can also set the variable.
 #
 # It keeps a pid file rather than searching the process table by name. Searching by name is what
 # it looks like it should do, and it does not work: the shell running the search has the pattern

@@ -20,7 +20,8 @@ class Markdown(unittest.TestCase):
         """22 October 2026: camera photos, named JPEG_2026..., showed as a broken picture."""
         src = MD.read_text().replace("import { fileUrl } from '../../data/api'", STUB)
         with tempfile.TemporaryDirectory() as d:
-            Path(d, "md.mjs").write_text(src)
+            Path(d, "math.mjs").write_text(MD.with_name("math.js").read_text())
+            Path(d, "md.mjs").write_text(src.replace("from './math'", "from './math.mjs'"))
             run = (f"import {{ light }} from {str(Path(d, 'md.mjs'))!r}\n"
                    "console.log(light('![p](JPEG_2026_1.jpg) _it_', 'creator'))")
             got = subprocess.run([NODE, "--input-type=module", "-e", run],
@@ -33,7 +34,8 @@ class Markdown(unittest.TestCase):
         """A delegate's picture, saved in its parent's outbox, must not show broken."""
         src = MD.read_text().replace("import { fileUrl } from '../../data/api'", STUB)
         with tempfile.TemporaryDirectory() as d:
-            Path(d, "md.mjs").write_text(src)
+            Path(d, "math.mjs").write_text(MD.with_name("math.js").read_text())
+            Path(d, "md.mjs").write_text(src.replace("from './math'", "from './math.mjs'"))
             run = (f"import {{ light }} from {str(Path(d, 'md.mjs'))!r}\n"
                    "console.log(light('![a](/x/.platform/outbox/acme/a.png) "
                    "![b](/x/.platform/outbox/creator/b.png)', 'acme-core'))")

@@ -43,19 +43,23 @@ Rules, all in code:
 Nothing here logs a title, a plan or a result.
 """
 
+import datetime
 import json
 import re
 import threading
 import uuid
 
-from . import clock, config, logs
+from . import clock, config, logs, storage
 
 log = logs.get(__name__)
 
 _lock = threading.RLock()
 
 STATES = ("offered", "yes", "waiting_remind", "done", "closed", "no", "dismissed", "mine",
-          "ticked", "talking")
+          "ticked", "talking", "held")
+# "held": a task of his that waits on an item of his Owed list ("till
+# that time don't show it as an open item if it depends on someone"). It is off his list and has
+# no nags. When the Owed item is ticked or dropped, it becomes "mine": see _release().
 # "talking": they answered an offer with Prompt and words rather than Yes or No. The card leaves
 # Waiting and waits for Jev, who reads their words and the agent's reply. See prompted().
 OPEN = ("offered", "yes", "waiting_remind", "talking")
@@ -77,6 +81,7 @@ SHOW_ANSWERED = 3 * 86400
 TITLE_CHARS = 160
 SOURCE_CHARS = 200
 DELIVERABLE_CHARS = 200
+PREP_CHARS = 2000
 STEP_CHARS = 200
 MIN_STEPS, MAX_STEPS = 2, 8
 RESULT_CHARS = 2000
@@ -132,6 +137,8 @@ def _blank(ev):
     return {"id": ev["id"], "agent": ev.get("agent") or "", "side": ev.get("side") or "personal",
             "title": ev.get("title") or "", "source": ev.get("source") or "",
             "deliverable": ev.get("deliverable") or "", "plan": [], "plan_state": "none",
+            "prep": ev.get("prep") or "", "prep_file": ev.get("prep_file") or "",
+            "proactive": bool(ev.get("proactive")),
             "state": "offered", "created": at, "updated": at, "why": "", "result": "",
             "result_file": "", "remind": None, "reminded_at": None, "mode": None,
             # The nag (nags.py): the owner's brief for the nag runs, when the next one comes, and
@@ -146,7 +153,10 @@ def _apply(tasks, ev):
     kind = ev.get("event")
     if kind == "offered":
         if ev.get("id") and ev["id"] not in tasks:
-            tasks[ev["id"]] = _blank(ev)
+            task = _blank(ev)
+            if ev.get("plan"):
+                task.update(plan=list(ev["plan"]), plan_state="ready")
+            tasks[ev["id"]] = task
         return
     if kind in ("mine", "owed"):
         if ev.get("id") and ev["id"] not in tasks:
@@ -155,13 +165,21 @@ def _apply(tasks, ev):
                          "due": ev.get("due"), "who": ev.get("who") or "",
                          "brief": ev.get("brief") or "",
                          "night_ok": bool(ev.get("night_ok"))})
+            if ev.get("client_id"):
+                task["client_id"] = ev["client_id"]
             if ev.get("owner"):
                 task["owner"] = ev["owner"]
+            if ev.get("waits_for"):
+                task["waits_for"] = ev["waits_for"]
+            if kind == "mine" and ev.get("after"):
+                task["state"] = "held"
+                task["after"] = ev["after"]
             tasks[ev["id"]] = task
         return
     task = tasks.get(ev.get("id"))
     if not task:
         return
+    was_owed = task["state"] == "owed"
     task["updated"] = ev.get("at") or task["updated"]
     if kind == "plan_asked":
         task["plan_state"] = "asked"
@@ -208,38 +226,93 @@ def _apply(tasks, ev):
         task["closed_at"] = task["updated"]
         task["closed_by"] = ev.get("actor") or OWNER_ID
     elif kind == "moved":
+        before = task.get("due")
         task["due"] = ev.get("due")
-        # A new time starts the nags again from it.
+        task.pop("nag_from", None)
+        # A new time starts the nags again from it. A move to a later day also counts the quiet
+        # notifications afresh: a quiet task that had used its two and was moved to tomorrow
+        # stayed silent for good. A move within the day does not, or an agent pushing a task an
+        # hour on would undo the limit of two.
         task["nag_at"] = None
+        if _later_day(before, task["due"]):
+            _fresh_count(task)
     elif kind == "nag":
+        if "waits_for" in ev:
+            task["waits_for"] = ev["waits_for"]
         if "brief" in ev:
             task["brief"] = ev.get("brief") or ""
         if "next" in ev:
             task["nag_at"] = ev.get("next")
         if "off" in ev:
             task["nag_off"] = bool(ev.get("off"))
+        if "alarms_off" in ev:
+            task["alarms_off"] = bool(ev["alarms_off"])
         if "night_ok" in ev:
             task["night_ok"] = bool(ev.get("night_ok"))
+    elif kind == "reminder_mode":
+        task["reminder_mode"] = ev["mode"]
+        task["alarms_off"] = ev["mode"] != "ring"
+        task["nag_off"] = ev["mode"] == "off"
+    elif kind == "notification_reserved":
+        task["notification_count"] = task.get("notification_count", 0) + 1
+        task["notification_day_count"] = (task.get("notification_day_count", 0)
+                                          if task.get("notification_day") == ev["day"] else 0) + 1
+        task["notification_day"] = ev["day"]
     elif kind == "nag_logged":
         task["nag_log"] = (task.get("nag_log") or [])[-(NAG_LOG - 1):] + [
             {"at": ev.get("at"), "text": ev.get("text") or ""}]
     elif kind == "said":
         # The exchange about an offer, kept on its card: what they wrote through Prompt and what
-        # the agent answered (The owner, 1 November 2026: "I have no idea what this is").
+        # the agent answered.
         task["thread"] = (task.get("thread") or [])[-(THREAD - 1):] + [
             {"at": ev.get("at"), "who": "owner" if ev.get("who") == "owner" else "agent",
              "text": ev.get("text") or ""}]
     elif kind == "asked":
         task["asked"] = True
+    elif kind == "released":
+        if task["state"] == "held":
+            task["state"] = "mine"
+            task["due"] = ev.get("due")
+            task["nag_at"] = None
     elif kind == "reopened":
         task["state"] = (task.get("kind") or "mine") if task["agent"] == OWNER_ID else "yes"
         task["closed_at"] = None
+        _fresh_count(task)
+
+    if was_owed and kind in ("ticked", "dismissed"):
+        return _start_waiting_nags(tasks, task)
+
+
+def _start_waiting_nags(tasks, owed):
+    """Fold the nag release from the same durable row that closed the Owed item."""
+    released = []
+    for task in tasks.values():
+        if task.get("waits_for") != owed["id"]:
+            continue
+        del task["waits_for"]
+        if task["state"] == "mine":
+            task["nag_from"] = task["nag_at"] = owed["updated"]
+            released.append(task)
+    return released
+
+
+def _later_day(before, after):
+    try:
+        return (datetime.datetime.fromtimestamp(float(after)).date()
+                > datetime.datetime.fromtimestamp(float(before)).date())
+    except (TypeError, ValueError, OSError):
+        return after is not None
+
+
+def _fresh_count(task):
+    task["notification_count"] = 0
+    task["notification_day_count"] = 0
 
 
 def _read(path):
     tasks = {}
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 line = line.strip()
                 if not line:
@@ -267,12 +340,15 @@ def _held():
 def _write(st, ev):
     ev = dict(ev)
     ev.setdefault("at", clock.now())
-    with open(st["path"], "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(ev) + "\n")
-    _apply(st["tasks"], ev)
+    logs.append_row(st["path"], json.dumps(ev), durable=True)
+    released = _apply(st["tasks"], ev)
     task = st["tasks"].get(ev.get("id"))
     if task:
-        _emit("tasks", {"event": ev["event"], "task": _view(task), "actor": ev.get("actor")})
+        _emit("tasks", {"event": ev["event"], "task": _view(task), "actor": ev.get("actor"),
+                        "from": ev.get("from")})
+    for task in released or ():
+        _emit("tasks", {"event": "nag_released", "task": _view(task), "actor": ev.get("actor"),
+                        "resolution": ev["event"]})
     return ev
 
 
@@ -294,14 +370,18 @@ def _view(task):
         out["by_name"] = _name(task["by"])
     out["open"] = task["state"] in OPEN
     if task["agent"] == OWNER_ID:
-        from . import nags, owners
+        from . import nags, owners, reminders
         out["owner"] = owners.owner(task)
+        out["owner_name"] = _name(out["owner"])
+        out["reminder_kind"] = reminders.shown(task)
         # Said at once, so the owner can tell them: a nag that falls in the night waits.
         out["nag_waits_until"] = nags.waits_until(task)
     return out
 
 
 def _visible(task, now):
+    if task["state"] == "held":
+        return False
     if task["state"] in OPEN or task["state"] in STAYS:
         return True
     if task["state"] in FINISHED:
@@ -324,15 +404,17 @@ def listing(side=None):
                 "offered": sum(1 for t in open_ if t["state"] == "offered")}
 
 
-def finished(before=None, limit=PAGE):
-    """GET /api/tasks/done: the Done list, newest first, `limit` at a time, older than `before`."""
+def finished(before=None, limit=PAGE, keep=None):
+    """GET /api/tasks/done: the Done list, newest first, `limit` at a time, older than `before`.
+    `keep` picks the rows a caller may see. It runs before the paging, so a page is never short."""
     try:
         before = float(before) if before not in (None, "") else None
     except (TypeError, ValueError):
         before = None
     limit = max(1, min(int(limit or PAGE), 50))
     with _lock:
-        rows = [t for t in _held()["tasks"].values() if t["state"] in FINISHED]
+        rows = [t for t in _held()["tasks"].values()
+                if t["state"] in FINISHED and (keep is None or keep(t))]
         rows.sort(key=lambda t: -(t.get("closed_at") or t["updated"]))
         if before is not None:
             rows = [t for t in rows if (t.get("closed_at") or t["updated"]) < before]
@@ -364,10 +446,10 @@ def _same_day(a, b):
     return _dt.datetime.fromtimestamp(a).date() == _dt.datetime.fromtimestamp(b).date()
 
 
-def offer(agent, title, source, deliverable, plan_steps=None):
+def offer(agent, title, source, deliverable, plan_steps=None, prep=None, prep_file=None):
     """A new card from an agent. ValueError for a bad offer or a repeat, PermissionError past
     ten in a day."""
-    from . import registry, vault
+    from . import proactive, registry, vault
     agent = _clean(agent, 64)
     rec = registry.get(agent)
     if not rec:
@@ -390,14 +472,30 @@ def offer(agent, title, source, deliverable, plan_steps=None):
         if sum(1 for t in mine if _same_day(t["created"], now)) >= PER_DAY:
             raise PermissionError(f"you have offered {PER_DAY} tasks today, which is the limit. "
                                   "Offer the rest tomorrow if they still matter")
-        ev = _write(st, {"event": "offered", "id": uuid.uuid4().hex[:10], "agent": agent,
-                         "side": vault.side_of(rec), "title": title, "source": source,
-                         "deliverable": deliverable})
+        # Checked before the card exists. A bad plan used to raise after the "offered" event was
+        # written: the agent saw an error, the card stood and counted toward the ten, and the
+        # retry with a good plan was refused as "you already offered this task".
+        initial_plan = _steps(plan_steps) if plan_steps else []
+        prep = _clean(prep, PREP_CHARS)
+        prep_file = _clean(prep_file, 200)
+        if (prep or prep_file) and not proactive.effective(agent):
+            raise PermissionError("prepared offers require Proactive mode with Calm off")
+        if prep_file:
+            from . import files
+            if files.resolve(rec, prep_file, "outbox") is None:
+                raise ValueError(f"no file called {prep_file} in your outbox; save it there first")
+        ev = {"event": "offered", "id": uuid.uuid4().hex[:10], "agent": agent,
+              "side": vault.side_of(rec), "title": title, "source": source,
+              "deliverable": deliverable}
+        if initial_plan:
+            ev["plan"] = initial_plan
+        # A proactive agent's card carries its finished preparation (proactive.py), so the card
+        # draws as ready and his Yes means only "take it outside".
+        if prep or prep_file:
+            ev.update({"prep": prep, "prep_file": prep_file, "proactive": True})
+        ev = _write(st, ev)
         task = _view(st["tasks"][ev["id"]])
     log.info("tasks: %s offered %s", agent, task["id"])
-    # The owner's call, 9 October: an offer may carry its plan, so the card can be answered at once.
-    if plan_steps:
-        task = plan(task["id"], agent, plan_steps)
     return task
 
 
@@ -406,14 +504,19 @@ def _own(task, agent):
         raise PermissionError(f"task {task['id']} belongs to {task['agent']}, not to you")
 
 
-def plan(task_id, agent, steps):
-    """The agent's plan, two to eight short steps, on its own card: with the offer, or when they ask."""
+def _steps(steps):
     if not isinstance(steps, list):
         raise ValueError("steps is a list of short sentences")
     steps = [_clean(s, STEP_CHARS) for s in steps]
     steps = [s for s in steps if s]
     if not MIN_STEPS <= len(steps) <= MAX_STEPS:
         raise ValueError(f"a plan is {MIN_STEPS} to {MAX_STEPS} short steps")
+    return steps
+
+
+def plan(task_id, agent, steps):
+    """The agent's plan, two to eight short steps, on its own card: with the offer, or when they ask."""
+    steps = _steps(steps)
     with _lock:
         st = _held()
         task = _task(st, task_id)
@@ -438,6 +541,9 @@ def done(task_id, agent, result, file=None):
         st = _held()
         task = _task(st, task_id)
         _own(task, agent)
+        if (task["state"] in ("done", "closed") and task["result"] == result
+                and (task.get("result_file") or "") == name):
+            return _view(task)
         if task["state"] != "yes":
             raise ValueError(f"task {task_id} is {task['state']}. Only a task the owner said yes "
                              "to can be done")
@@ -588,22 +694,70 @@ def dismiss(task_id, actor=None):
     with _lock:
         st = _held()
         task = _task(st, task_id)
+        # An agent takes back only its own offer ("agents don't take
+        # back their offers when stale, make them"). His own tasks follow owners.py as before.
+        if actor and actor != OWNER_ID and task["agent"] not in (OWNER_ID, actor):
+            raise PermissionError("only the agent that offered this card can take it back")
+        # Taking back an offer, not his approved work: a card he said yes to, or one with a result
+        # waiting for his tick, stays until he deals with it.
+        if actor and actor != OWNER_ID and task["agent"] == actor and task["state"] in ("yes", "done"):
+            raise PermissionError(f"the owner has this card at '{task['state']}'; it is his to clear")
         if task["state"] != "dismissed":
+            was = task["state"]
             _write(st, {"event": "dismissed", "id": task_id, "actor": actor or OWNER_ID})
+            if was == "owed":
+                _release(st, task_id, actor or OWNER_ID)
         return _view(task)
 
 
 # -- the task list: the owner's own tasks, and closing or reopening -----------------------
 
-def add_mine(title, by=None, due=None, side=None, brief=None, night_ok=False, owner=None):
-    """A task of the owner's own. Added by the owner, by an agent for them, or by an alarm with a
-    label.
+def _owed_on_side(st, owed_id, side):
+    owed_id = _clean(owed_id, 64)
+    item = st["tasks"].get(owed_id)
+    if not item or item.get("kind") != "owed" or item["side"] != side:
+        raise KeyError(f"there is no item {owed_id} on your Owed list")
+    return item
+
+
+def _open_owed_id(st, owed_id, side):
+    item = _owed_on_side(st, owed_id, side)
+    if item["state"] != "owed":
+        raise ValueError("the Owed item is already closed")
+    return item["id"]
+
+
+# tasks showed "365d" late. Agents work out the due time in seconds
+# themselves, and two of them put 22 Nov in 2025 instead of 2026. A new task due over a week ago is
+# almost always that slip, so it is refused with a word the agent can act on.
+PAST_LIMIT = 7 * 86400
+
+
+def _new_due(due):
+    try:
+        due = float(due) if due not in (None, "") else None
+    except (TypeError, ValueError):
+        raise ValueError("due is a time in seconds")
+    if due is not None and due < clock.now() - PAST_LIMIT:
+        when = datetime.datetime.fromtimestamp(due).strftime("%d %b %Y")
+        raise ValueError(f"due is {when}, more than a week ago. Check the year: today is "
+                         f"{datetime.datetime.fromtimestamp(clock.now()).strftime('%d %b %Y')}")
+    return due
+
+
+def add_mine(title, by=None, due=None, side=None, brief=None, night_ok=False, owner=None,
+             after=None, waits_for=None, client_id=None):
+    """A task of the owner's own. Added by him, by an agent for him, or by an alarm with a label.
 
     It carries a side, and it is always the one side there is (vault.SIDE). `side` is accepted
     for older callers and ignored.
 
     `owner` is the agent the owner picks to look after it when adding it. None leaves it to the
     home agent (owners.py).
+
+    `after` is the id of an item on his Owed list. The task is held until that item is ticked or
+    dropped: off his list, no nags. Then it shows, due at once unless its due time is later.
+    `waits_for` leaves the task on the list and starts only its nags when the Owed item closes.
     """
     from . import registry, vault
     title = _clean(title, TITLE_CHARS)
@@ -618,17 +772,30 @@ def add_mine(title, by=None, due=None, side=None, brief=None, night_ok=False, ow
         if not rec or rec.get("parent"):
             raise KeyError(f"there is no agent called {owner}")
     side = vault.SIDE
-    try:
-        due = float(due) if due not in (None, "") else None
-    except (TypeError, ValueError):
-        raise ValueError("due is a time in seconds")
+    if client_id is not None and (by != OWNER_ID or not isinstance(client_id, str) or
+                                  not re.fullmatch(r"[0-9a-f]{32}", client_id)):
+        raise ValueError("Invalid task creation ID.")
     with _lock:
         st = _held()
-        if any(t["state"] == "mine" and t["title"].lower() == title.lower()
+        if client_id:
+            prior = next((t for t in st["tasks"].values() if t.get("client_id") == client_id), None)
+            if prior:
+                if prior["title"] != title or prior["side"] != side:
+                    raise ValueError("That creation ID belongs to another task.")
+                return _view(prior)
+        due = _new_due(due)
+        if any(t["state"] in ("mine", "held") and t["title"].lower() == title.lower()
                for t in st["tasks"].values()):
             raise ValueError("that task is already on their list")
+        after = _clean(after, 64) or None
+        if after and waits_for is not None:
+            raise ValueError("use either after_owed or waits_for")
+        if after and _owed_on_side(st, after, side)["state"] != "owed":
+            after = None
         ev = {"event": "mine", "id": uuid.uuid4().hex[:10], "title": title, "by": by,
               "side": side, "actor": by}
+        if client_id:
+            ev["client_id"] = client_id
         if due:
             ev["due"] = due
         if _clean(brief, BRIEF_CHARS):
@@ -637,8 +804,22 @@ def add_mine(title, by=None, due=None, side=None, brief=None, night_ok=False, ow
             ev["night_ok"] = True
         if owner:
             ev["owner"] = owner
+        if after:
+            ev["after"] = after
+        if waits_for is not None:
+            ev["waits_for"] = _open_owed_id(st, waits_for, side)
         ev = _write(st, ev)
         return _view(st["tasks"][ev["id"]])
+
+
+def _release(st, owed_id, actor):
+    """The Owed item is ticked or dropped: each task held for it goes on his list. Due now, unless
+    its own due time is later. Its owner hears of it, so it can fix the brief."""
+    now = clock.now()
+    for t in list(st["tasks"].values()):
+        if t["state"] == "held" and t.get("after") == owed_id:
+            due = t["due"] if t.get("due") and t["due"] > now else now
+            _write(st, {"event": "released", "id": t["id"], "due": due, "actor": actor})
 
 
 def find_mine(words, side=None):
@@ -667,10 +848,7 @@ def add_owed(title, who, by, due=None):
     rec = registry.get(_clean(by, 64))
     if not rec:
         raise KeyError(f"there is no agent called {by}")
-    try:
-        due = float(due) if due not in (None, "") else None
-    except (TypeError, ValueError):
-        raise ValueError("due is a time in seconds")
+    due = _new_due(due)
     with _lock:
         st = _held()
         if any(t["state"] == "owed" and t["title"].lower() == title.lower()
@@ -694,6 +872,8 @@ def tick(task_id, actor=None):
             raise ValueError(f"task {task_id} is {_name(task['agent'])}'s. They close it with Yes")
         if task["state"] in ("mine", "owed"):
             _write(st, {"event": "ticked", "id": task_id, "actor": actor or OWNER_ID})
+            if task.get("kind") == "owed":
+                _release(st, task_id, actor or OWNER_ID)
         return _view(task)
 
 
@@ -708,12 +888,13 @@ def move(task_id, due, actor=None):
         task = _task(st, task_id)
         if task["agent"] != OWNER_ID or task["state"] != "mine":
             raise ValueError(f"task {task_id} is not an open task of theirs")
-        _write(st, {"event": "moved", "id": task_id, "due": due, "actor": actor or OWNER_ID})
+        _write(st, {"event": "moved", "id": task_id, "due": due, "from": task.get("due"),
+                    "actor": actor or OWNER_ID})
         return _view(task)
 
 
 def set_nag(task_id, agent, brief=None, next_in_minutes=None, next_at=None, off=None,
-            note=None, night_ok=None):
+            note=None, night_ok=None, alarms_off=None, waits_for=None):
     """The owner, or a nag run in its name, keeping one of their tasks' nags: a new brief, when the
     next nag comes, nags off or on again, and one line for the log. Only the task's owner."""
     from . import owners
@@ -725,6 +906,10 @@ def set_nag(task_id, agent, brief=None, next_in_minutes=None, next_at=None, off=
         if agent != owners.owner(task):
             raise ValueError(f"task {task_id} is {_name(owners.owner(task))}'s to nag about")
         ev = {"event": "nag", "id": task_id, "actor": agent}
+        if waits_for is not None:
+            if task["state"] != "mine":
+                raise ValueError("only a task on his own list can wait for an Owed item")
+            ev["waits_for"] = _open_owed_id(st, waits_for, task["side"])
         if brief is not None:
             ev["brief"] = _clean(brief, BRIEF_CHARS)
         if next_in_minutes not in (None, ""):
@@ -739,6 +924,8 @@ def set_nag(task_id, agent, brief=None, next_in_minutes=None, next_at=None, off=
             ev["next"] = float(next_at)
         if off is not None:
             ev["off"] = bool(off)
+        if alarms_off is not None:
+            ev["alarms_off"] = bool(alarms_off)
         if night_ok is not None:
             ev["night_ok"] = night_ok is True
         if len(ev) > 3:
@@ -841,14 +1028,14 @@ def for_agent(agent):
         if t.get("result"):
             bits.append("result: " + t["result"][:300])
         return " | ".join(bits)
-    yours = sorted([t for t in rows if t["agent"] == agent and t["state"] not in ("dismissed",)],
-                   key=lambda t: -t["updated"])[:30]
     from . import registry, vault
     rec = registry.get(agent)
     side = vault.side_of(rec) if rec else "personal"
+    offers = [t for t in rows if t["agent"] == agent and t["side"] == side]
+    yours = sorted([t for t in offers if t["state"] != "dismissed"], key=lambda t: -t["updated"])[:30]
     owed = sorted([t for t in rows if t["agent"] == OWNER_ID and t["state"] == "owed"
                    and t["side"] == side], key=lambda t: (t.get("due") or 9e12, t["created"]))
-    his = sorted([t for t in rows if t["agent"] == OWNER_ID and t["state"] == "mine"
+    his = sorted([t for t in rows if t["agent"] == OWNER_ID and t["state"] in ("mine", "held")
                   and t["side"] == side],
                  key=lambda t: (t.get("due") or 9e12, t["created"]))
     from . import owners
@@ -856,9 +1043,15 @@ def for_agent(agent):
 
     def his_line(t):
         who = owners.owner(t)
+        if t["state"] == "held":
+            return line(t) + f" | hidden until Owed item {t.get('after')} is ticked" + (
+                " | yours" if who == agent else f" | owner {_name(who)}")
+        out = line(t)
+        if t.get("waits_for"):
+            out += f" | nags wait for Owed item {t['waits_for']}"
         if who != agent:
-            return line(t) + f" | owner {_name(who)}"
-        out = line(t) + " | yours"
+            return out + f" | owner {_name(who)}"
+        out += " | yours"
         if t.get("nag_off"):
             return out + " | nags off"
         from . import nags
@@ -885,7 +1078,16 @@ def for_agent(agent):
         who = "The owner" if by == OWNER_ID else _name(by)
         when = _dt.datetime.fromtimestamp(t["closed_at"]).strftime("%a %d %b %H:%M")
         return f"{t['id']} | {t['title']} | ticked {when} by {who}"
-    return {"your_tasks": [line(t) for t in yours], "owner_tasks": [his_line(t) for t in his],
+    # Offers still waiting on him, oldest first, with their age, so a stale one is easy to see
+    # and take back with task_drop.
+    def offer_line(t):
+        days = int((clock.now() - t["created"]) // 86400)
+        age = "today" if days < 1 else f"{days} day{'s' if days > 1 else ''} ago"
+        return f"{t['id']} | {t['title']} | offered {age}, no answer yet | from {t.get('source') or '?'}"
+    waiting = sorted([t for t in offers if t["state"] in ("offered", "waiting_remind")],
+                     key=lambda t: t["created"])
+    return {"your_open_offers": [offer_line(t) for t in waiting],
+            "your_tasks": [line(t) for t in yours], "owner_tasks": [his_line(t) for t in his],
             "owed_to_owner": [owed_line(t) for t in owed],
             "done_recently": [done_line(t) for t in gone]}
 
@@ -972,6 +1174,7 @@ def save_settings(fields):
     fields = fields if isinstance(fields, dict) else {}
     if "plan_prompt" not in fields and "hot_hours" not in fields:
         raise ValueError("send plan_prompt or hot_hours")
+    updates = {}
     if "hot_hours" in fields:
         try:
             hours = float(fields["hot_hours"])
@@ -979,32 +1182,22 @@ def save_settings(fields):
             raise ValueError("hot_hours is a number of hours")
         if not 0 <= hours <= 24 * 14:
             raise ValueError("hot_hours is between 0 and 336")
-        with _lock:
-            held = _saved()
-            held["hot_hours"] = hours
-            path = _settings_file()
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(held))
-            tmp.replace(path)
-        if "plan_prompt" not in fields:
-            return settings()
-    text = fields["plan_prompt"]
-    if text is not None and not isinstance(text, str):
-        raise ValueError("plan_prompt is text")
-    text = (text or "").replace("\r\n", "\n").strip()
-    if len(text) > PROMPT_CHARS:
-        raise ValueError(f"The prompt is longer than {PROMPT_CHARS} characters.")
+        updates["hot_hours"] = hours
+    if "plan_prompt" in fields:
+        text = fields["plan_prompt"]
+        if text is not None and not isinstance(text, str):
+            raise ValueError("plan_prompt is text")
+        text = (text or "").replace("\r\n", "\n").strip()
+        if len(text) > PROMPT_CHARS:
+            raise ValueError(f"The prompt is longer than {PROMPT_CHARS} characters.")
+        updates["plan_prompt"] = text if text != DEFAULT_PLAN_PROMPT else ""
     with _lock:
         held = _saved()
-        if text and text != DEFAULT_PLAN_PROMPT:
-            held["plan_prompt"] = text
-        else:
+        held.update(updates)
+        if held.get("plan_prompt") == "":
             held.pop("plan_prompt", None)
-        path = _settings_file()
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(held))
-        tmp.replace(path)
-    return settings()
+        storage.write_text(_settings_file(), json.dumps(held))
+        return settings()
 
 
 def reset():

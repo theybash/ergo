@@ -5,8 +5,8 @@
    above the composer, because the composer is for typing and a sentence over it was read as a
    warning about the composer itself.
 
-   The socket hook keeps every note it has ever heard, and never drops one. This keeps the last
-   three and forgets each after nine seconds, because a note is worth one read. It also gives
+   The socket keeps a short list of recent notes. This shows the last three and forgets each
+   after nine seconds, because a note is worth one read. It also gives
    the screen a way to say something of its own, which the hook has no room for: a send that
    failed, an answer the daemon refused, a file that landed. */
 
@@ -18,8 +18,8 @@ const KEEP = 3
 
 export function useNotes(id, fromSocket) {
   const [notes, setNotes] = useState([])
-  // How many of the socket's notes have been taken already, and a counter for stable keys.
-  const taken = useRef(0)
+  // Keep the last note read, since the socket can drop older notes from the list.
+  const seen = useRef(null)
   const seq = useRef(0)
 
   const say = useCallback(function (text) {
@@ -31,7 +31,7 @@ export function useNotes(id, fromSocket) {
 
   // Another agent, another conversation. Its notes are not yours.
   useEffect(function () {
-    taken.current = 0
+    seen.current = null
     /* oxlint-disable-next-line react/set-state-in-effect -- the agent on screen changed, and a
      * note about the last one must not survive the change. */
     setNotes([])
@@ -39,20 +39,16 @@ export function useNotes(id, fromSocket) {
 
   useEffect(function () {
     const all = fromSocket || []
-    if (all.length <= taken.current) {
-      // Shorter than last time means a new socket, so start counting again.
-      taken.current = all.length
-      return
-    }
-    const fresh = all.slice(taken.current).map(function (n) {
+    const fresh = all.slice(all.indexOf(seen.current) + 1).map(function (n) {
       seq.current += 1
       return { id: seq.current, text: n.text, at: n.at || Date.now() }
     })
-    taken.current = all.length
+    seen.current = all[all.length - 1] || null
+    if (!fresh.length) { return }
     /* oxlint-disable-next-line react/set-state-in-effect -- the socket is an external system
      * and a frame from it is the only thing that can start a note. */
     setNotes(function (rows) { return rows.concat(fresh).slice(-KEEP) })
-  }, [fromSocket])
+  }, [id, fromSocket])
 
   useEffect(function () {
     if (!notes.length) { return undefined }

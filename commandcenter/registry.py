@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 
-from . import config
+from . import config, storage
 
 log = logging.getLogger("cc.registry")
 
@@ -47,6 +47,9 @@ def _blank(**kw):
         "opencode_session": None,
         "cwd": str(os.path.expanduser("~")),
         "model": None,
+        # Reasoning effort for Claude Code (--effort): low, medium, high, xhigh or max. None is
+        # Claude Code's own default. Give it here, in the chat's + menu.
+        "effort": None,
         "role": None,            # "master", "pa", or nothing
         "unix_user": None,       # set only for an agent quarantined as another user
         "permission_mode": config.DEFAULT_PERMISSION_MODE,
@@ -104,13 +107,11 @@ def _load():
     _loaded = True
 
 
-def _save():
+def _save(records=None):
     """Write through a temporary file so a crash mid-write cannot leave half a list."""
     config.ensure_dirs()
-    tmp = config.AGENTS_FILE.with_suffix(".tmp")
-    payload = {"version": 1, "agents": list(_agents.values())}
-    tmp.write_text(json.dumps(payload, indent=2))
-    tmp.replace(config.AGENTS_FILE)
+    payload = {"version": 1, "agents": list((_agents if records is None else records).values())}
+    storage.write_text(config.AGENTS_FILE, json.dumps(payload, indent=2))
 
 
 def all(include_hidden=False):
@@ -191,18 +192,27 @@ def create(name, cwd, model=None, role=None, permission_mode=None, unix_user=Non
         )
         if role == "master" and any(a["role"] == "master" for a in _agents.values()):
             raise ValueError("there is already a master")
+        _save({**_agents, wanted: rec})
         _agents[wanted] = rec
-        _save()
         return dict(rec)
 
 
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
 def update(agent_id, **fields):
-    allowed = {"name", "model", "schedule", "note", "hidden", "permission_mode",
+    allowed = {"name", "model", "effort", "schedule", "note", "hidden", "permission_mode",
                "last_activity", "last_seen", "session_id", "role", "views", "cwd", "autocompact",
                "codex_thread", "engine", "opencode_session", "archived"}
     bad = set(fields) - allowed
     if bad:
         raise ValueError(f"cannot set {sorted(bad)}")
+    if "autocompact" in fields and fields["autocompact"] not in (None, True, False,
+                                                                 *config.AUTOCOMPACT_SIZES):
+        raise ValueError("autocompact must be false, null or one of "
+                         + ", ".join(config.AUTOCOMPACT_SIZES))
+    if fields.get("effort") not in (None, *EFFORTS):
+        raise ValueError(f"effort must be one of {', '.join(EFFORTS)}")
     if "engine" in fields:
         wanted = (fields["engine"] or "").strip()
         if wanted not in ENGINES:
@@ -245,9 +255,10 @@ def update(agent_id, **fields):
         rec = _agents.get(agent_id)
         if not rec:
             return None
-        rec.update(fields)
-        _save()
-        return dict(rec)
+        updated = {**rec, **fields}
+        _save({**_agents, agent_id: updated})
+        _agents[agent_id] = updated
+        return dict(updated)
 
 
 def touch(agent_id, ts=None):

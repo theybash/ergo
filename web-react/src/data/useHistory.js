@@ -30,7 +30,7 @@ function rowKey(row) {
 
 /* One key per row. Two rows alike in every part of rowKey get a count after the second. With pos
  * in the key that happens only with an older daemon, and then the count depends on the window. */
-function keyed(got) {
+export function keyed(got) {
   const seen = new Map()
   return got.map((r) => {
     const k = rowKey(r)

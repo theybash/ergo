@@ -19,9 +19,13 @@ Terminal output therefore never needs escaping, and the reader never needs to gu
 import base64
 import hashlib
 import json
+import select
 import socket
 import struct
 import threading
+import time
+
+WRITE_TIMEOUT = 2.0
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -99,13 +103,37 @@ class WebSocket:
         else:
             header.append(127)
             header += struct.pack("!Q", n)
-        try:
-            with self.lock:
-                self.conn.sendall(bytes(header) + payload)
-            return True
-        except OSError:
-            self.closed = True
-            return False
+        with self.lock:
+            if self.closed:
+                return False
+            try:
+                self._write_frame(bytes(header) + payload)
+            except OSError:
+                self.closed = True
+                self.close()
+                return False
+        return True
+
+    def _write_frame(self, data):
+        # A phone that stops reading must release the chat parser. Keep reads blocking.
+        pending = memoryview(data)
+        deadline = time.monotonic() + WRITE_TIMEOUT
+        writable = None
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("websocket write timed out")
+            try:
+                written = self.conn.send(pending, socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                if writable is None:
+                    writable = select.poll()
+                    writable.register(self.conn, select.POLLOUT)
+                writable.poll(max(1, int(remaining * 1000)))
+                continue
+            if not written:
+                raise ConnectionError("websocket closed during write")
+            pending = pending[written:]
 
     def send_bytes(self, data):
         return self._send(BINARY, data)
@@ -120,10 +148,11 @@ class WebSocket:
         if not self.closed:
             self._send(CLOSE, struct.pack("!H", code) + reason)
             self.closed = True
-            try:
-                self.conn.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+        # A failed write can already have set closed while the reader is still blocked.
+        try:
+            self.conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     # -- reading -----------------------------------------------------------------
 

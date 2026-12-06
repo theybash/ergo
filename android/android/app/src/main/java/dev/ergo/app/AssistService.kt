@@ -23,11 +23,17 @@ class AssistService : VoiceInteractionService() {
     override fun onReady() {
         super.onReady()
         running = this
+        RecordingCache.prune(this)
     }
 
     override fun onShutdown() {
         if (running === this) running = null
         super.onShutdown()
+    }
+
+    override fun onDestroy() {
+        if (running === this) running = null
+        super.onDestroy()
     }
 
     /* The lock screen's assistant shortcut, on phones that offer one. The same bar. */

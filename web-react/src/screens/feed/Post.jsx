@@ -1,5 +1,4 @@
-/* One post, drawn the same in the feed and in the agent's own chat (from user feedback:
-   "the cards should also be able to be displayed in chat, it's elegant really").
+/* One post, drawn the same in the feed and in the agent's own chat .
 
    A post is something an agent shows him: a suggestion, a find, a draft. It is not a task, so
    there is nothing to finish. The x hides it from the feed, and so does a right swipe; that is all.
@@ -16,6 +15,7 @@
    own chat, with the post quoted above the message box). In the chat the card is framed, has no
    face, and no Chat or x: he is already there. */
 
+import VideoPlayer from './VideoPlayer'
 import { useState } from 'react'
 import { createPortal } from 'react-dom'
 import cc from '../../data/api'
@@ -27,8 +27,13 @@ import Swipe from '../../primitives/Swipe'
 import '../chat/chat.css'
 import './feed.css'
 import Face, { faceColour } from '../../primitives/Face'
+import QACard from './QACard'
+import Prose from '../chat/Prose'
 
 export { faceColour }
+
+const clock = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hour12: false })
+const monthDay = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' })
 
 export function ago(at) {
   const s = Math.max(0, Date.now() / 1000 - (at || 0))
@@ -36,9 +41,9 @@ export function ago(at) {
   if (s < 3600) { return Math.floor(s / 60) + 'm' }
   const d = new Date(at * 1000)
   const today = new Date()
-  const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
+  const hm = clock.format(d)
   if (d.toDateString() === today.toDateString()) { return hm }
-  return d.toLocaleDateString([], { day: 'numeric', month: 'short' }) + ' ' + hm
+  return monthDay.format(d) + ' ' + hm
 }
 
 function mediaSrc(post, m) {
@@ -53,21 +58,27 @@ function Media({ post }) {
   const [open, setOpen] = useState(null)
   const items = post.media || []
   if (!items.length) { return null }
+  // The pictures the view can swipe through, in grid order. Videos play in the grid instead.
+  const pics = items.filter(function (m) { return m.kind !== 'video' })
+  const at = open === null ? -1 : open
+  const pic = at >= 0 ? pics[at] : null
   return (
     <div className={'fd-media n' + items.length}>
-      {open ? createPortal(
+      {pic ? createPortal(
         // On the body, so no swiped or blurred card around it pins it inside the card. A portal
         // still bubbles to the card in React, so the view's touches stop here.
         <div onPointerDown={stop} onPointerMove={stop} onPointerUp={stop} onClick={stop}>
-          <ImageView src={open.src} alt={open.alt} onClose={function () { setOpen(null) }} />
+          <ImageView src={mediaSrc(post, pic)} alt={pic.alt || ''} onClose={function () { setOpen(null) }}
+            onPrev={at > 0 ? function () { setOpen(at - 1) } : null}
+            onNext={at < pics.length - 1 ? function () { setOpen(at + 1) } : null} />
         </div>, document.body) : null}
       {items.map(function (m, i) {
         const src = mediaSrc(post, m)
         return m.kind === 'video' ? (
-          <video key={i} src={src} controls muted playsInline preload="metadata" aria-label={m.alt || 'video'}></video>
+          <VideoPlayer key={i} src={src} alt={m.alt || ''} />
         ) : (
           <a key={i} href={src} target="_blank" rel="noreferrer"
-            onClick={function (e) { e.preventDefault(); e.stopPropagation(); setOpen({ src: src, alt: m.alt || '' }) }}>
+            onClick={function (e) { e.preventDefault(); e.stopPropagation(); setOpen(pics.indexOf(m)) }}>
             <img src={src} alt={m.alt || ''} loading="lazy" />
           </a>
         )
@@ -162,7 +173,7 @@ export default function Post({ post, agent, onScreen, onToast, inChat }) {
             <button type="button" className="fd-x" onClick={hide} aria-label="Hide this post">{ICONS.hide}</button>
           )}
         </p>
-        <p className="fd-text">{post.text}</p>
+        {post.qa ? <QACard qa={post.qa} name={name} onToast={onToast} /> : <Prose className="fd-text fd-md" text={post.text} agent={post.agent} />}
 
         <Media post={post} />
 

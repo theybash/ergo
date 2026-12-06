@@ -36,7 +36,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import broker, clock, config, files, logs, registry, vault
+from . import broker, clock, config, files, logs, registry, storage, vault
 
 log = logs.get(__name__)
 
@@ -80,17 +80,14 @@ def _saved():
 
 
 def _save(held):
-    path = _file()
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(held, indent=1))
-    tmp.replace(path)
+    storage.write_text(_file(), json.dumps(held, indent=1), mode=0o600)
 
 
 def listing():
     """What Config shows: every outside agent, never a token."""
     with _lock:
         return [{"id": oid, "name": r["name"], "side": r["side"], "created": r.get("created"),
-                 "seen": r.get("seen")} for oid, r in sorted(_saved().items())]
+                 "seen": r.get("seen")} for oid, r in sorted(_saved().items()) if r.get("token")]
 
 
 def add(name, side=None):
@@ -105,8 +102,11 @@ def add(name, side=None):
     with _lock:
         held = _saved()
         base, n = oid, 2
-        while oid in held or registry.get(oid):
-            oid, n = f"{base}-{n}", n + 1
+        old_sessions = {row.get("oid") for row in _sessions().values() if isinstance(row, dict)}
+        while (oid in held or oid in old_sessions or registry.get(oid)
+               or (config.VAR / "outside" / f"{oid}.jsonl").exists()):
+            suffix = f"-{n}"
+            oid, n = base[:41 - len(suffix)] + suffix, n + 1
         token = "ergo_" + secrets.token_urlsafe(32)
         held[oid] = {"name": name, "side": side, "token": _hash(token), "created": clock.now(),
                      "seen": None}
@@ -118,8 +118,10 @@ def add(name, side=None):
 def remove(oid):
     with _lock:
         held = _saved()
-        if held.pop(oid, None) is None:
+        if not (held.get(oid) or {}).get("token"):
             raise KeyError(oid)
+        # Keep the id reserved for the old mailbox and sessions. A new token gets a new id.
+        held[oid] = {"revoked": True}
         _save(held)
     log.info("outside agent %s removed", oid)
     return {"ok": True}
@@ -181,11 +183,12 @@ def attach(me, sid):
 
     A session id the daemon does not know is taken as a new session, rather than refused.
     """
-    me = dict(me, side=vault.SIDE, fixed=True, session=sid or None, client=None)
+    me = dict(me, side=vault.SIDE, fixed=True, session=None, client=None)
     if sid:
         with _lock:
             row = _sessions().get(sid)
         if row and row.get("oid") == me["id"]:
+            me["session"] = sid
             me["client"] = row.get("client")
     return me
 
@@ -196,6 +199,8 @@ def _remember(me, **change):
     with _lock:
         held = _sessions()
         row = held.get(me["session"]) or {"oid": me["id"]}
+        if row.get("oid") != me["id"]:
+            return
         row.update(change, at=clock.now())
         held[me["session"]] = row
         _save_sessions(held)
@@ -206,7 +211,7 @@ def _remember(me, **change):
 def deliver(to, sender, text, file=None):
     """A Ergo agent's answer to an outside agent. `file` is a path in the sender's folder."""
     with _lock:
-        if to not in _saved():
+        if not (_saved().get(to) or {}).get("token"):
             raise KeyError(f"no outside agent called {to}")
     rec = registry.get(sender)
     if not rec:
@@ -214,16 +219,15 @@ def deliver(to, sender, text, file=None):
     row = {"at": clock.now(), "from": sender, "from_name": rec.get("name") or sender,
            "side": vault.side_of(rec), "text": str(text or "")[:TEXT_MAX]}
     if file:
-        path = Path(file).expanduser()
-        if not path.is_absolute():
-            path = Path(rec["cwd"]) / path
-        path = path.resolve()
-        if not path.is_file() or not _inside(path, Path(rec["cwd"])):
+        root, path = _place(rec, str(Path(file).expanduser()))
+        if not path.is_file():
             raise ValueError("the file must be in your own folder")
         if path.stat().st_size > FILE_MAX:
             raise ValueError("a file over 10 MB")
-        row["file"] = {"name": path.name, "path": str(path.relative_to(Path(rec["cwd"]).resolve()))}
+        row["file"] = {"name": path.name, "path": str(path.relative_to(root))}
     with _arrived:
+        if not (_saved().get(to) or {}).get("token"):
+            raise KeyError(f"no outside agent called {to}")
         with open(_box(to), "a") as fh:
             fh.write(json.dumps(row) + "\n")
         _arrived.notify_all()
@@ -261,11 +265,20 @@ def _agent(me, agent):
     return rec
 
 
+def _browser_path(target, relative, browser_root):
+    return target.is_relative_to(browser_root) or any(
+        part.startswith(".chrome") for part in relative.parts)
+
+
 def _place(rec, path):
     root = Path(rec["cwd"]).resolve()
     target = (root / (path or "")).resolve()
-    if not _inside(target, root):
-        raise ValueError("that path is outside the agent's folder")
+    try:
+        relative = target.relative_to(root)
+    except ValueError:
+        raise ValueError("that path is outside the agent's folder") from None
+    if _browser_path(target, relative, (config.VAR / "browsers").resolve()):
+        raise PermissionError("browser profiles are private")
     return root, target
 
 
@@ -324,13 +337,20 @@ def t_list_files(me, agent, path=""):
     if not target.is_dir():
         raise ValueError("not a folder")
     rows = []
+    browser_root = (config.VAR / "browsers").resolve()
     for dirpath, dirnames, filenames in os.walk(target):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP and not d.startswith(".chrome"))
+        folder = Path(dirpath)
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP and not _browser_path(
+            folder / d, (folder / d).relative_to(root), browser_root))
         for f in sorted(filenames):
-            p = Path(dirpath) / f
+            p = folder / f
             try:
-                st = p.stat()
-            except OSError:
+                actual = p.resolve() if p.is_symlink() else p
+                if not actual.is_relative_to(root) or _browser_path(
+                    actual, actual.relative_to(root), browser_root):
+                    continue
+                st = actual.stat()
+            except (OSError, RuntimeError):
                 continue
             rows.append({"path": str(p.relative_to(root)), "bytes": st.st_size,
                          "modified": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))})
@@ -342,13 +362,17 @@ def t_list_files(me, agent, path=""):
 
 def t_get_file(me, agent, path):
     rec = _agent(me, agent)
-    _, target = _place(rec, path)
-    if not target.is_file():
-        raise ValueError("no such file")
-    size = target.stat().st_size
+    root, target = _place(rec, path)
+    try:
+        with files.open_workspace_file(root, target.relative_to(root)) as source:
+            if os.fstat(source.fileno()).st_size > FILE_MAX:
+                raise ValueError("a file over 10 MB")
+            data = source.read(FILE_MAX + 1)
+    except (FileNotFoundError, NotADirectoryError):
+        raise ValueError("no such file") from None
+    size = len(data)
     if size > FILE_MAX:
         raise ValueError("a file over 10 MB")
-    data = target.read_bytes()
     try:
         return {"path": path, "bytes": size, "text": data.decode("utf-8")}
     except UnicodeDecodeError:

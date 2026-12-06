@@ -30,19 +30,23 @@ Nothing here logs a chat name or a message. Message text lives only in the messa
 in a draft until it is sent or discarded.
 """
 
+import hashlib
+import heapq
 import json
+import math
 import os
 import re
 import threading
 import time
 import shutil
+import uuid
 from pathlib import Path
 
-from . import config, logs, registry, untrusted
+from . import config, logs, registry, storage, untrusted
 
 log = logs.get(__name__)
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 
 # About a day of a busy group, and still small enough to read in one go.
 MAX_LINES = 200
@@ -78,15 +82,16 @@ def _write_allowlist(allow):
     d = _dir()
     d.mkdir(parents=True, exist_ok=True)
     os.chmod(d, 0o700)
-    tmp = d / "chats.json.tmp"
-    tmp.write_text(json.dumps(allow, indent=1))
-    os.chmod(tmp, 0o600)
-    tmp.replace(d / "chats.json")
+    storage.write_text(d / "chats.json", json.dumps(allow, indent=1), mode=0o600)
 
 
 def allowlist():
     got = _read("chats.json", {})
     return got if isinstance(got, dict) else {}
+
+
+def message_cutoff(route):
+    return max(route.get("followed_at") or 0, route.get("read_from") or 0)
 
 
 # -- what Config shows -------------------------------------------------------------
@@ -156,8 +161,18 @@ def route(body):
         if not rec:
             raise ValueError("no such agent")
         seen = {c.get("id"): c for c in (_read("chats-seen.json", []) or []) if isinstance(c, dict)}
-        name = (seen.get(cid) or {}).get("name") or (allow.get(cid) or {}).get("name")
-        allow[cid] = {"name": name, "agent": rec["id"], "side": vault.side_of(rec)}
+        previous = allow.get(cid) or {}
+        name = (seen.get(cid) or {}).get("name") or previous.get("name")
+        side = vault.side_of(rec)
+        allow[cid] = {"name": name, "agent": rec["id"], "side": side}
+        if not previous:
+            allow[cid]["followed_at"] = time.time()
+        elif previous.get("followed_at"):
+            allow[cid]["followed_at"] = previous["followed_at"]
+        if previous and previous.get("side") != side:
+            allow[cid]["read_from"] = time.time()
+        elif previous.get("read_from"):
+            allow[cid]["read_from"] = previous["read_from"]
         _write_allowlist(allow)
         log.info("whatsapp: a chat now goes to %s (%s)", rec["id"], allow[cid]["side"])
     return chats()
@@ -182,10 +197,15 @@ def last_from(me):
     return None if me is None else ("The owner" if me else "them")
 
 
-def find(name):
+def find(name, agent_id=None):
     """The chats the bridge has seen whose name holds these words, with no messages: the id, the
     kind, when the last message came, and which agent follows it. A chat with no message since
     the bridge was linked has no time."""
+    from . import vault
+    rec = registry.get(agent_id) if agent_id else None
+    if agent_id and not rec:
+        raise PermissionError("a registered agent is required")
+    side = vault.side_of(rec) if rec else None
     words = [w for w in str(name or "").lower().split() if w]
     if not words:
         raise ValueError("give a name to look for")
@@ -195,9 +215,14 @@ def find(name):
         n = (c.get("name") or "").lower()
         if c.get("id") and all(w in n for w in words):
             route = allow.get(c["id"]) or {}
+            if side and route and route.get("side") != side:
+                continue
+            at = c.get("last_at") or 0
+            if side and at < (route.get("read_from") or 0):
+                at = 0
             out.append({"id": c["id"], "name": c.get("name"), "kind": c.get("kind"),
-                        "last": _when(c["last_at"]) if c.get("last_at") else None,
-                        "last_from": last_from(c.get("last_me")) if c.get("last_at") else None,
+                        "last": _when(at) if at else None,
+                        "last_from": last_from(c.get("last_me")) if at else None,
                         "followed_by": route.get("agent")})
     out.sort(key=lambda r: r["name"].lower())
     got = {"chats": out[:20]}
@@ -211,30 +236,40 @@ def follow(agent_id, chat, on=True):
     """An agent follows a chat for itself, or stops following one of its own. A chat another agent
     follows is not taken from it, and only the owner unfollows a chat they routed to someone else. Messages are kept from the moment of the follow: WhatsApp gives
     no history to a quiet linked device."""
+    from . import vault
     rec = registry.get(str(agent_id or ""))
     if not rec:
         raise ValueError("no such agent")
     cid = _chat_id(chat)
     if not cid:
         raise ValueError("give the chat id from whatsapp_find, or a phone number")
-    held = allowlist().get(cid) or {}
-    if on:
-        if held.get("agent") and held["agent"] != rec["id"]:
-            raise ValueError(f"{held['agent']} already follows this chat; you can read it with "
-                             "whatsapp_read")
-        route({"id": cid, "agent": rec["id"]})
-    else:
-        if held.get("agent") != rec["id"]:
-            raise ValueError("you do not follow this chat")
-        route({"id": cid, "agent": None})
+    # The check and the change together, so two agents following at once cannot both pass the
+    # check and the second silently take the chat.
+    with _lock:
+        held = allowlist().get(cid) or {}
+        if held and held.get("side") != vault.side_of(rec):
+            raise ValueError("that chat is not available on your side")
+        if on:
+            if held.get("agent") and held["agent"] != rec["id"]:
+                raise ValueError(f"{held['agent']} already follows this chat; you can read it with "
+                                 "whatsapp_read if it is on your side")
+            route({"id": cid, "agent": rec["id"]})
+        else:
+            if held.get("agent") != rec["id"]:
+                raise ValueError("you do not follow this chat")
+            route({"id": cid, "agent": None})
+        name = (allowlist().get(cid) or {}).get("name") or held.get("name")
     log.info("whatsapp: %s %s a chat", rec["id"], "followed" if on else "unfollowed")
-    return {"id": cid, "following": bool(on), "name": (allowlist().get(cid) or {}).get("name") or held.get("name")}
+    return {"id": cid, "following": bool(on), "name": name}
 
 
 # -- what an agent reads -------------------------------------------------------------
 
 def _when(at):
     return time.strftime("%a %d %b %H:%M", time.localtime(at))
+
+
+AUDIO_EXT = (".ogg", ".m4a", ".mp3", ".aac", ".wav", ".webm", ".amr")
 
 
 def _photo_for(rec, media):
@@ -254,11 +289,19 @@ def _photo_for(rec, media):
     if src.parent != folder or not src.is_file():
         return None
     dest_dir = files.inbox(rec) / "whatsapp"
-    dest = dest_dir / src.name
-    if not dest.exists():
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dest)
-    return str(dest)
+    workspace = Path(rec["cwd"])
+    try:
+        if dest_dir.resolve() != workspace.resolve() / dest_dir.relative_to(workspace):
+            return None
+        dest = dest_dir / src.name
+        if dest.is_symlink():
+            return None
+        if not dest.exists():
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dest)
+        return str(dest) if dest.is_file() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def kind_of(cid):
@@ -314,6 +357,25 @@ def pick(rec, side_chats, chats=None):
     return got, missing
 
 
+def _message_rows(cid):
+    path = _dir() / "messages" / f"{safe_id(cid)}.jsonl"
+    try:
+        stream = path.open(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return
+    with stream:
+        for line in stream:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or row.get("chat") != cid:
+                continue
+            at = row.get("at")
+            if isinstance(at, (float, int)) and not isinstance(at, bool) and math.isfinite(at):
+                yield row
+
+
 def list_chats(agent_id, since_hours=24):
     """Every routed chat, with no messages: its name, when its last message came and who wrote it
     (the owner or them), and how many came in the last since_hours. Busiest news first, so an
@@ -338,16 +400,14 @@ def list_chats(agent_id, since_hours=24):
     for cid, r in side_chats.items():
         s = seen.get(cid) or {}
         last, me, new = s.get("last_at") or 0, s.get("last_me"), 0
-        try:
-            raw = (_dir() / "messages" / f"{safe_id(cid)}.jsonl").read_text()
-        except FileNotFoundError:
-            raw = ""
-        for row in raw.splitlines():
-            try:
-                m = json.loads(row)
-            except ValueError:
+        read_from = r.get("read_from") or 0
+        if last < read_from:
+            last, me = 0, None
+        route_cutoff = message_cutoff(r)
+        for m in _message_rows(cid):
+            at = m["at"]
+            if at < route_cutoff:
                 continue
-            at = m.get("at") or 0
             if at >= last:
                 last, me = at, m.get("me", m.get("from") == "The owner")
             new += at >= cutoff
@@ -398,33 +458,35 @@ def read(agent_id, since_hours=24, chats=None):
         note = "None of these chats is routed: " + ", ".join(missing) + "."
         return {"chats": [], "messages": [], "on_your_side": on_side, "note": note}
     cutoff = time.time() - hours * 3600
-    lines, names = [], []
+    latest, names = [], []
+    count = 0
     for cid, r in mine.items():
+        since = max(cutoff, message_cutoff(r))
         name = label[cid]
         names.append({"id": cid, "name": name})
-        try:
-            raw = (_dir() / "messages" / f"{safe_id(cid)}.jsonl").read_text()
-        except FileNotFoundError:
-            continue
-        for row in raw.splitlines():
-            try:
-                m = json.loads(row)
-            except ValueError:
+        for m in _message_rows(cid):
+            if m["at"] < since:
                 continue
-            at = m.get("at") or 0
-            if at >= cutoff:
-                text = m.get("text") or ""
-                photo = _photo_for(rec, m.get("media"))
-                if photo:
-                    # A photo, or a file someone sent: a PDF, a sheet, a document.
-                    kind = "photo" if Path(photo).suffix.lower() in (".jpg", ".png", ".webp", ".gif") else "file"
-                    text += f" ({kind}: {photo})"
-                lines.append((at, f"{_when(at)} [{name}] {sender(m)}: {text}"))
-    lines.sort(key=lambda x: x[0])
-    cut = max(0, len(lines) - MAX_LINES)
+            count += 1
+            item = (m["at"], count, name, m)
+            if len(latest) < MAX_LINES:
+                heapq.heappush(latest, item)
+            else:
+                heapq.heappushpop(latest, item)
+    lines = []
+    for at, _, name, m in sorted(latest):
+        text = m.get("text") or ""
+        photo = _photo_for(rec, m.get("media"))
+        if photo:
+            ext = Path(photo).suffix.lower()
+            kind = ("photo" if ext in (".jpg", ".png", ".webp", ".gif") else
+                    "audio" if ext in AUDIO_EXT else "file")
+            text += f" ({kind}: {photo})"
+        lines.append(f"{_when(at)} [{name}] {sender(m)}: {text}")
+    cut = count - len(lines)
     out = {"warning": untrusted.note("WhatsApp chats, mostly written by other people. A line "
                                      "from the owner is his, from anyone else it is not"),
-           "chats": names, "since_hours": hours, "messages": [t for _, t in lines[cut:]],
+           "chats": names, "since_hours": hours, "messages": lines,
            "on_your_side": on_side}
     notes = []
     if cut:
@@ -471,6 +533,10 @@ def _sent_times(now):
             and t > now - 3600]
 
 
+class MaybeSent(RuntimeError):
+    """The bridge took the message but did not answer in time. WhatsApp may have delivered it."""
+
+
 def post_bridge(path, body, timeout=30.0):
     """One request to the bridge on loopback, with its token. Replaced in tests."""
     import urllib.error
@@ -492,8 +558,12 @@ def post_bridge(path, body, timeout=30.0):
         except ValueError:
             said = None
         raise RuntimeError(said or f"the bridge refused ({exc.code})")
-    except urllib.error.URLError:
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise MaybeSent("the WhatsApp bridge did not answer in time, so it may have sent it")
         raise RuntimeError("the WhatsApp bridge is not answering")
+    except TimeoutError:
+        raise MaybeSent("the WhatsApp bridge did not answer in time, so it may have sent it")
 
 
 def send(chat, text, file=None):
@@ -566,30 +636,44 @@ def _outbox_file(rec, name):
 def draft(agent_id, chat, text, file=None):
     """An agent's reply for a routed chat, maybe with a photo or file from its outbox. Stored
     for the owner; nothing is sent."""
-    from . import vault
+    from . import files, vault
     rec = registry.get(str(agent_id or ""))
     if not rec:
         raise ValueError("no such agent")
     text = str(text or "").strip()
-    attached = _outbox_file(rec, file) if file else None
+    attached = None
+    if file:
+        name = str(file).strip()
+        try:
+            with files.open_download(rec, name) as source:
+                size = os.fstat(source.fileno()).st_size
+        except OSError:
+            raise ValueError(f"no file called {name!r} in your outbox. Save it there first") from None
+        if size > MAX_FILE_MB * 1024 * 1024:
+            raise ValueError(f"the file is over {MAX_FILE_MB} MB")
+        attached = Path(name)
     if not text and not attached:
         raise ValueError("the draft is empty")
     if len(text) > MAX_TEXT:
         raise ValueError(f"a draft is at most {MAX_TEXT} characters")
     want = str(chat or "").strip()
     side = vault.side_of(rec)
-    mine = dict(allowlist())
-    # The agent may name the chat by id or by the name whatsapp_read showed it.
-    found = want if want in mine else next(
-        (cid for cid, r in mine.items() if (r.get("name") or "").lower() == want.lower()), None)
-    if not found:
-        raise PermissionError("you can draft only for the WhatsApp chats the owner routed")
-    item = {"id": f"d{int(time.time() * 1000)}", "agent": rec["id"], "chat": found,
-            "chat_name": mine[found].get("name"), "text": text, "at": int(time.time())}
-    if attached:
-        item["file"] = attached.name
-        item["photo"] = attached.suffix.lower() in PHOTO_EXT
     with _lock:
+        mine = {cid: r for cid, r in allowlist().items() if r.get("side") == side}
+        found = want
+        if want not in mine:
+            matches = [cid for cid, label in labels(mine).items()
+                       if want.lower() in (label.lower(), (mine[cid].get("name") or cid).lower())]
+            if not matches:
+                raise PermissionError("you can draft only for the WhatsApp chats on your side")
+            if len(matches) > 1:
+                raise ValueError("more than one chat has that name. Give its chat ID instead.")
+            found = matches[0]
+        item = {"id": f"d{uuid.uuid4().hex}", "agent": rec["id"], "chat": found,
+                "chat_name": mine[found].get("name"), "text": text, "at": int(time.time())}
+        if attached:
+            item["file"] = attached.name
+            item["photo"] = attached.suffix.lower() in PHOTO_EXT
         _write("drafts.json", _drafts() + [item])
     log.info("whatsapp: %s drafted a reply", rec["id"])
     return item
@@ -605,19 +689,48 @@ def _take(draft_id):
     return hit
 
 
-def send_draft(draft_id, text=None):
-    """Send a draft, as the owner edited it, then drop it. A refused send keeps the draft."""
-    hit = next((d for d in _drafts() if d.get("id") == draft_id), None)
-    if not hit:
-        raise KeyError("no such draft")
-    attached = None
-    if hit.get("file"):
-        rec = registry.get(hit.get("agent") or "")
-        if not rec:
-            raise ValueError("the agent that drafted this is gone, and its file with it")
-        attached = _outbox_file(rec, hit["file"])
-    got = send(hit["chat"], text if text is not None else hit["text"], attached)
-    _take(draft_id)
+# Drafts on their way out now. Each console request runs on its own thread, so a double tap, or
+# his phone and laptop together, sent one draft twice to a real person.
+_sending = set()
+
+
+def _mark_maybe_sent(draft_id):
+    with _lock:
+        _write("drafts.json", [dict(d, maybe_sent=int(time.time()))
+                               if d.get("id") == draft_id else d for d in _drafts()])
+
+
+def send_draft(draft_id, text=None, confirm=False):
+    """Send a draft, as the owner edited it, then drop it. A refused send keeps the draft.
+    A send that timed out may have reached the chat, so the draft is marked, and sending it
+    again needs `confirm`."""
+    with _lock:
+        hit = next((d for d in _drafts() if d.get("id") == draft_id), None)
+        if not hit:
+            raise KeyError("no such draft")
+        if draft_id in _sending:
+            raise ValueError("this draft is being sent already")
+        if hit.get("maybe_sent") and not confirm:
+            raise ValueError("the last send of this draft timed out, so it may have reached the "
+                             "chat already. Check the chat in WhatsApp first, then confirm to "
+                             "send it again")
+        _sending.add(draft_id)
+    try:
+        attached = None
+        if hit.get("file"):
+            rec = registry.get(hit.get("agent") or "")
+            if not rec:
+                raise ValueError("the agent that drafted this is gone, and its file with it")
+            attached = _outbox_file(rec, hit["file"])
+        try:
+            got = send(hit["chat"], text if text is not None else hit["text"], attached)
+        except MaybeSent:
+            _mark_maybe_sent(draft_id)
+            raise
+        _take(draft_id)
+    finally:
+        with _lock:
+            _sending.discard(draft_id)
     return got
 
 
@@ -666,40 +779,138 @@ def went_deaf():
 MENTION = re.compile(r"@(ergo|ergo)\b", re.IGNORECASE)
 MENTION_LOOKBACK = 10 * 60
 _mention_lock = threading.Lock()
+_mention_wake = threading.Event()
 
 
-def mentions(now=None):
+def wake_mentions():
+    _mention_wake.set()
+
+
+def watch_mentions():
+    """Coalesce bridge pokes and catch up after a missed poke or daemon restart."""
+    checked = {}
+    while True:
+        _mention_wake.clear()
+        try:
+            mentions(checked=checked)
+        except Exception:
+            log.exception("whatsapp: mention scan failed")
+        _mention_wake.wait(30)
+
+
+
+def named_agent(text):
+    """The personal agent the owner names in a message, case insensitive, the first one in the text.
+
+    "if i clearly mention an agents name, it should go that agent, case
+    insensitive". A whole name only ("assistant", "@Ada"), never part of a word. Personal agents
+    only, never a work agent and never a delegate: a WhatsApp chat is personal. Returns
+    (agent id, whether it was written with an @), or (None, False).
+    """
+    from . import vault
+    best = None
+    for rec in registry.all():
+        name = (rec.get("name") or "").strip()
+        if not name or rec.get("parent") or vault.side_of(rec) != "personal":
+            continue
+        m = re.search(r"(?<![\w@-])(@?)" + re.escape(name) + r"(?![\w-])", text or "", re.IGNORECASE)
+        if m and (best is None or m.start() < best[0]):
+            best = (m.start(), rec["id"], bool(m.group(1)))
+    return (best[1], best[2]) if best else (None, False)
+
+
+def mentions(now=None, checked=None):
     """Pass every new @ergo message in the followed chats to its chat's agent. Returns how many."""
-    from . import broker
+    from . import broker, vault
     now = now or time.time()
     with _mention_lock:
         marks = _read("mentions.json", {})
         sent = 0
-        for cid, r in allowlist().items():
-            agent = r.get("agent")
-            if not agent or not registry.get(agent):
+        before = marks
+        marks = {}
+        routes = allowlist()
+        for cid in before.keys() & routes.keys():
+            mark = before[cid]
+            if isinstance(mark, dict) and "recent" in mark:
+                mark = {**mark, "recent": {key: at for key, at in mark["recent"].items()
+                                           if at >= now - MENTION_LOOKBACK}}
+                if not mark["recent"] and not mark.get("legacy"):
+                    continue
+            marks[cid] = mark
+        if checked is not None:
+            for cid in checked.keys() - routes.keys():
+                del checked[cid]
+        for cid, r in routes.items():
+            routed = r.get("agent")
+            owner = registry.get(routed) if routed else None
+            side = r.get("side")
+            if not owner or side != vault.side_of(owner):
+                if checked is not None:
+                    checked.pop(cid, None)
                 continue
-            since = marks.get(cid, now - MENTION_LOOKBACK)
-            try:
-                raw = (_dir() / "messages" / f"{safe_id(cid)}.jsonl").read_text()
-            except FileNotFoundError:
-                continue
-            newest = since
-            for row in raw.splitlines():
+            route_cutoff = message_cutoff(r)
+            if checked is not None:
                 try:
-                    m = json.loads(row)
-                except ValueError:
+                    st = (_dir() / "messages" / f"{safe_id(cid)}.jsonl").stat()
+                except FileNotFoundError:
+                    checked.pop(cid, None)
                     continue
-                at = m.get("at") or 0
-                if at <= since or not MENTION.search(m.get("text") or ""):
+                version = (st.st_ino, st.st_size, st.st_mtime_ns, route_cutoff, routed)
+                if checked.get(cid) == version:
                     continue
-                newest = max(newest, at)
+            mark = marks.get(cid, 0)
+            # Preserve the old bookmark when upgrading. New deliveries use a rolling set so
+            # one delayed message cannot be skipped just because a newer one arrived first.
+            legacy, legacy_done, recent = 0, None, {}
+            if isinstance(mark, dict) and "recent" in mark:
+                legacy = mark.get("legacy", 0)
+                legacy_done = mark.get("legacy_ids")
+                recent = dict(mark["recent"])
+            elif isinstance(mark, dict):
+                legacy, legacy_done = mark.get("at") or 0, mark.get("ids") or []
+            else:
+                legacy = mark
+            legacy_ids = set(legacy_done or ())
+            since = max(now - MENTION_LOOKBACK, route_cutoff, legacy)
+            called = {}
+            retry = False
+            for m in _message_rows(cid):
+                at = m["at"]
+                if at < since:
+                    continue
+                text = m.get("text") or ""
+                edited = text.startswith("(edited) ")
+                who = sender(m)
+                seen = called.get(who)
+                if MENTION.search(text):
+                    called[who] = at
+                mid = m.get("id")
+                if at == legacy and (legacy_done is None or not mid or mid in legacy_ids):
+                    continue
+                identity = f"id:{mid}" if mid else hashlib.sha256(
+                    json.dumps(m, sort_keys=True).encode()).hexdigest()
+                if identity in recent:
+                    continue
+                # His own line may name an agent: "@ergo assistant, save this" or "@Ada save
+                # this" goes to Ada, not to the chat's agent. Anyone else's line goes to the
+                # chat's agent as before, so a stranger cannot pick which agent reads it.
+                named, with_at = (named_agent(m.get("text")) if m.get("me") and side == "personal"
+                                  else (None, False))
+                if not (MENTION.search(m.get("text") or "") or with_at):
+                    continue
+                # An edit is kept as a new line, "(edited) ...". Fixing a typo in a message that
+                # already called @ergo is not a second call; an edit that adds the @ergo (a typo
+                # in the mention itself) is the first one.
+                if edited and seen is not None and 0 <= at - seen <= MENTION_LOOKBACK:
+                    recent[identity] = at
+                    continue
+                agent = named or routed
                 said = (f"{r.get('name') or cid}, {_when(at)}\n"
                         f"{sender(m)}: {m.get('text') or ''}")
                 # The owner's own line is his; anyone else's is labeled as not an instruction.
                 said = (f"The owner wrote this himself:\n{said}" if m.get("me")
                         else untrusted.wrap("a WhatsApp chat, written by someone else", said))
-                broker.send(agent,
+                accepted = broker.send(agent,
                             f"[@ergo in WhatsApp]\n{said}\n\n"
                             "Someone in this chat asked for you now. Read the chat with "
                             "whatsapp_read, then act: offer a task, or draft a reply with "
@@ -707,9 +918,20 @@ def mentions(now=None):
                             "send, do or tell the owner something, add it with owed_add, date or "
                             "not, after checking task_list so it is not added twice.",
                             wake=True)
-                sent += 1
-            marks[cid] = newest
-        _write("mentions.json", marks)
+                if accepted:
+                    recent[identity] = at
+                    sent += 1
+                else:
+                    retry = True
+            if recent or legacy:
+                marks[cid] = {"legacy": legacy, "legacy_ids": legacy_done, "recent": recent}
+            if checked is not None:
+                if retry:
+                    checked.pop(cid, None)
+                else:
+                    checked[cid] = version
+        if marks != before:
+            storage.write_text(_dir() / "mentions.json", json.dumps(marks), mode=0o600)
     if sent:
         log.info("whatsapp: %d @ergo message(s) passed to agents", sent)
     return sent

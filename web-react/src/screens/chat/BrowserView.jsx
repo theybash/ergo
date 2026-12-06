@@ -20,15 +20,18 @@ import { useEffect, useRef, useState } from 'react'
 const BASE = (import.meta.env && import.meta.env.VITE_CC_API) || ''
 const PHONE = typeof window !== 'undefined' && (!!window.Capacitor || /Android|iPhone|iPad/i.test(navigator.userAgent || ''))
 
-function wsUrl(id) {
+function wsUrl(id, view) {
   const u = new URL(`/ws/browser/${id}`, BASE || window.location.origin)
   u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:'
+  if (view) { u.searchParams.set('view', view) }
   return u.toString()
 }
 
-export default function BrowserView({ id, active }) {
+export default function BrowserView({ id, active, view }) {
   const [status, setStatus] = useState(null)
   const [want, setWant] = useState(false)
+  const [connection, setConnection] = useState('connecting')
+  const [attempt, setAttempt] = useState(0)
   const [frame, setFrame] = useState(null)
   const [control, setControl] = useState(false)
   const [error, setError] = useState('')
@@ -73,9 +76,13 @@ export default function BrowserView({ id, active }) {
 
   useEffect(function () {
     if (!watching) { return undefined }
-    const ws = new WebSocket(wsUrl(id))
+    setConnection('connecting')
+    const ws = new WebSocket(wsUrl(id, view))
     sock.current = ws
-    ws.onopen = function () { setError('') }
+    ws.onopen = function () {
+      setConnection('open')
+      setError('')
+    }
     ws.onmessage = function (ev) {
       let m
       try { m = JSON.parse(ev.data) } catch { return }
@@ -95,9 +102,30 @@ export default function BrowserView({ id, active }) {
         setError(m.message || 'The browser said no.')
       }
     }
-    ws.onclose = function () { if (sock.current === ws) { sock.current = null } }
-    return function () { ws.close(); sock.current = null; setControl(false); setPhone(false) }
-  }, [watching, id])
+    function detach() {
+      if (sock.current !== ws) { return }
+      sock.current = null
+      setControl(false)
+      setPhone(false)
+      setOffer(null)
+      setFrame(null)
+      setSaved('')
+      setZoom({ k: 1, x: 0, y: 0 })
+      touches.current.clear()
+      pinch.current = null
+      drag.current = null
+    }
+    ws.onclose = function () {
+      if (sock.current !== ws) { return }
+      detach()
+      setConnection('closed')
+    }
+    return function () {
+      ws.onopen = ws.onmessage = ws.onclose = null
+      detach()
+      ws.close()
+    }
+  }, [watching, id, attempt, view])
 
   function send(msg) {
     const ws = sock.current
@@ -149,11 +177,15 @@ export default function BrowserView({ id, active }) {
       send({ t: 'scroll', dy: dy * (size.current.h / (img.current ? img.current.getBoundingClientRect().height : 600)), x: d.at && d.at.x, y: d.at && d.at.y })
     }
   }
-  function up(e) {
+  function endGesture(e) {
     touches.current.delete(e.pointerId)
     if (touches.current.size < 2) { pinch.current = null }
-    const d = drag.current
     drag.current = null
+  }
+
+  function up(e) {
+    const d = drag.current
+    endGesture(e)
     if (!control || !d || d.moved) { return }
     const p = at(e)
     if (p) { send({ t: 'tap', x: p.x, y: p.y }) }
@@ -179,10 +211,17 @@ export default function BrowserView({ id, active }) {
   return (
     <div className="bv">
       <div className="bv-bar">
-        <span className="bv-state">{control ? 'You have control' : 'Watching'}</span>
+        <span className="bv-state" role="status">{connection === 'closed' ? 'Disconnected'
+          : connection === 'connecting' ? 'Connecting' : control ? 'You have control' : 'Watching'}</span>
+        {connection === 'closed' ? (
+          <button type="button" className="chip bv-reconnect" onClick={function () { setAttempt(function (n) { return n + 1 }) }}>
+            Reconnect
+          </button>
+        ) : null}
         {zoom.k > 1 ? <button type="button" className="chip" onClick={function () { setZoom({ k: 1, x: 0, y: 0 }) }}>Fit</button> : null}
-        <button type="button" className="chip" aria-pressed={phone} onClick={togglePhone}>{phone ? 'Desktop layout' : 'Phone layout'}</button>
+        <button type="button" className="chip" aria-pressed={phone} disabled={connection !== 'open'} onClick={togglePhone}>{phone ? 'Desktop layout' : 'Phone layout'}</button>
         <button type="button" className={'chip' + (control ? '' : ' bv-take')}
+          disabled={connection !== 'open'}
           onClick={function () { send({ t: 'control', on: !control }) }}>
           {control ? 'Hand back' : 'Take over'}
         </button>
@@ -200,12 +239,12 @@ export default function BrowserView({ id, active }) {
       ) : null}
       {saved ? <p className="bv-saved" role="status">{saved}</p> : null}
       <div ref={screen} className={'bv-screen' + (control ? ' bv-live' : '')}
-        onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}
+        onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={endGesture}
         style={{ touchAction: control || zoom.k > 1 ? 'none' : 'pan-y' }}>
         {frame
           ? <img ref={img} src={frame} alt="The agent's browser" draggable="false"
               style={{ transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.k})`, transformOrigin: '0 0' }} />
-          : <p className="bv-wait">Opening the browser...</p>}
+          : connection !== 'closed' ? <p className="bv-wait">Opening the browser...</p> : null}
       </div>
       {control ? (
         <form className="bv-keys" onSubmit={sendTyping}>

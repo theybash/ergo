@@ -1,5 +1,4 @@
-/* Each screen and each tab keeps its own place on the page (from user feedback: "files are
-   started from the bottom when tapped. Even feed").
+/* Each screen and each tab keeps its own place on the page.
 
    Under 720px every screen and every tab of a chat scrolls the one page, window.scrollY. So a
    list opened after the chat started where the chat had left the page: at its bottom. Here each

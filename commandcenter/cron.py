@@ -20,21 +20,25 @@ once to do work whose moment has passed.
 """
 
 import json
+import hashlib
 import math
 import re
 import threading
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timedelta
 
-from . import clock, config, logs, status, telegram
+from . import clock, config, logs, status, storage, telegram
 
 log = logs.get(__name__)
 
 _lock = threading.RLock()
+_history_lock = threading.Lock()
 _jobs = None
 _stop = threading.Event()
 _listeners = []
+_continuity_locks = {}
 
 # Answer 32. Held for the whole run, not just the wake, because the memory is held for the whole
 # run too. Five jobs at 07:00 means four run and the fifth waits for a slot.
@@ -89,11 +93,9 @@ def _load():
 
 def _save():
     config.ensure_dirs()
-    tmp = config.JOBS_FILE.with_suffix(".tmp")
     # A version field from the start. agents.json has one and mailbox.json does not, and the one
     # without it is the one that will break silently when a field changes.
-    tmp.write_text(json.dumps({"version": 1, "jobs": list(_load().values())}, indent=2))
-    tmp.replace(config.JOBS_FILE)
+    storage.write_text(config.JOBS_FILE, json.dumps({"version": 1, "jobs": list(_load().values())}, indent=2))
 
 
 def _blank(**kw):
@@ -101,6 +103,7 @@ def _blank(**kw):
         "id": None,
         "agent": None,
         "task": None,
+        "thread": None,        # a thread in the agent's chat: its runs and results file there
         "at": None,            # "07:00", daily
         "every": None,         # seconds, an interval
         "once": None,          # a timestamp: runs once then, and never again
@@ -133,6 +136,10 @@ def _blank(**kw):
         "model": None,         # fresh only: haiku, sonnet, opus or a full id
         "reason": None,        # why a repeating job needs the main conversation
         "enabled": True,
+        # The task on his list this job reminds him about, if any. The job follows the task: a
+        # move shifts a one-off job by the same time, and a tick or a drop stops it (the owner's
+        # top complaint, raised 28 times: "the reminder still rang after I moved it").
+        "task_id": None,
         "timeout": config.JOB_TIMEOUT,
         # Success is reported as well as failure, because the answer is usually the point of the
         # job. quiet silences success only; a failure always reports.
@@ -149,7 +156,7 @@ def _blank(**kw):
         # three separate failures. last_fire cannot do this job: writing it would claim the job ran.
         "checked": None,
         "last_ran": None,      # did the run happen at all
-        "last_outcome": None,  # succeeded, failed, unclear, no reply, missed
+        "last_outcome": None,  # succeeded, failed, unclear, no reply, no connection, missed
         "last_summary": None,
         "runs": 0,
         "fails": 0,
@@ -160,8 +167,8 @@ def _blank(**kw):
 
 
 def _record(entry):
-    with open(config.JOB_LOG, "a") as fh:
-        fh.write(json.dumps(entry) + "\n")
+    with _history_lock:
+        logs.append_row(config.JOB_LOG, json.dumps(entry), durable=True)
 
 
 # -- when ------------------------------------------------------------------------
@@ -177,6 +184,14 @@ def _jitter(job_id):
 
 
 RETRY_SECONDS = 15 * 60
+# A run with no internet tries again every hour until one gets through (# "whenever I need the job to run try again every hour until the internet is back").
+OFFLINE_RETRY_SECONDS = 60 * 60
+# What a run that comes late because of the internet is told first. His words, 14 November 2026:
+# if it is time sensitive, no message and no draft; if it is not, run it.
+LATE_NOTE = ("[This run is late. It was due at {due}, but the laptop had no internet until now. "
+             "If this task only made sense at that time, and its moment has passed, do not send a "
+             "message, post, or make a draft for it: say in your result what was missed. If it is "
+             "not time sensitive, do it in full as usual.]\n\n")
 DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
@@ -210,6 +225,22 @@ def parse_date(value, name):
         raise ValueError(f"{name} is a date like 2026-10-20")
 
 
+def _interval(value):
+    if value is None:
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("an interval needs a number of seconds") from None
+    if not math.isfinite(value) or value < 60:
+        raise ValueError("an interval must be finite and at least 60 seconds")
+    try:
+        datetime.fromtimestamp(clock.now() + value)
+    except (OverflowError, OSError, ValueError):
+        raise ValueError("the interval puts the next run outside the calendar") from None
+    return value
+
+
 def parse_once(value, in_minutes=None):
     """A one-off time: "2026-10-16 09:00", an ISO time, a timestamp, or minutes from now."""
     if in_minutes is not None:
@@ -222,7 +253,16 @@ def parse_once(value, in_minutes=None):
     if isinstance(value, (int, float)):
         return float(value)
     text = str(value).strip().replace("T", " ")
-    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
+    # A time with its own zone ("...Z" or "+05:30") is that moment. Cut to 16 or 19 characters
+    # below, the zone was dropped and the time read as IST, so a UTC time ran 5.5 hours early.
+    if re.search(r"(Z|[+-]\d\d:?\d\d)$", text):
+        try:
+            when = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            when = None
+        if when is not None and when.tzinfo is not None:
+            return when.timestamp()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
         try:
             return datetime.strptime(text[:19 if fmt.endswith("%S") else 16], fmt).timestamp()
         except ValueError:
@@ -248,7 +288,7 @@ def _over(job, ts):
     return bool(job.get("until")) and datetime.fromtimestamp(ts).strftime("%Y-%m-%d") > job["until"]
 
 
-# A job that will never run again leaves the list (The owner, 1 November 2026: "Remove the cron that
+# A job that will never run again leaves the list ("Remove the cron that
 # never runs again and have run? What's the point of showing those jobs"). A one-off goes when its
 # run ends; one that was missed, or a repeat past its last date, goes this long after its last
 # moment, which also keeps a run still going safe from the sweep.
@@ -331,7 +371,8 @@ def _due_between(job, start, end):
     if job.get("once"):
         return 1 if start < float(job["once"]) <= end else 0
     if job.get("every") and not (job.get("days") or job.get("start") or job.get("until")):
-        return int((end - start) // float(job["every"]))
+        first = _next_raw(job, start)
+        return 0 if first > end else 1 + int((end - first) // float(job["every"]))
     if job.get("at") or job.get("every"):
         # Walk the days. A daily job cannot be due more than once a day, so the count is small
         # even after a fortnight with the laptop shut.
@@ -357,8 +398,10 @@ def _reschedule(job, after=None):
 # -- the public list -------------------------------------------------------------
 
 def all():
+    """Every job, each with "running": True while a run of it is going, so a guarded restart
+    can wait for it (9 Nov: a restart that saw no busy agent killed the night shift)."""
     with _lock:
-        return [dict(j) for j in _load().values()]
+        return [dict(j, running=j["id"] in _running) for j in _load().values()]
 
 
 def get(job_id):
@@ -409,8 +452,8 @@ def _kind_and_model(kind, model, reason, once):
 
 def add(agent, task, at=None, every=None, timeout=None, quiet=False, days=None, start=None,
         until=None, once=None, in_minutes=None, retries=0, kind=None, model=None, reason=None,
-        show=None, watch=None, debounce=None, check=None):
-    from . import registry
+        show=None, watch=None, debounce=None, check=None, task_id=None, thread=None):
+    from . import registry, threads as threads_mod
     rec = registry.get(agent)
     if not rec:
         raise KeyError(f"no such agent: {agent}")
@@ -418,6 +461,7 @@ def add(agent, task, at=None, every=None, timeout=None, quiet=False, days=None, 
     if not task:
         raise ValueError("a job needs a task")
     once = parse_once(once, in_minutes)
+    every = _interval(every)
     if sum(bool(x) for x in (at, every, once, watch)) != 1:
         raise ValueError("a job needs one of: a time of day, an interval, a one-off time, "
                          "or a path to watch")
@@ -433,22 +477,25 @@ def add(agent, task, at=None, every=None, timeout=None, quiet=False, days=None, 
         raise ValueError("retries is 0 to 3")
     if at and not AT.match(at):
         raise ValueError(f"a time of day looks like 07:00, not {at!r}")
-    if every is not None and float(every) < 60:
-        raise ValueError("an interval under a minute is a loop, not a schedule")
     kind, model, reason = _kind_and_model(kind, model, reason, once)
     show = _show_for(show, kind)
     check = _check_command(check)
+    task_id = _check_task(rec, task_id)
+    # a job can be tagged as thread and it will go there.
+    thread = (str(thread).strip() if thread else "") or None
+    if thread and not (threads_mod.ID.match(thread) and threads_mod.get(agent, thread)):
+        raise ValueError(f"there is no thread {thread} in this agent's chat")
 
     with _lock:
         if watch and sum(1 for j in _load().values()
                          if j["agent"] == agent and j.get("watch")) >= config.WATCH_MAX_JOBS:
             raise ValueError(f"an agent may have at most {config.WATCH_MAX_JOBS} watch jobs")
         job = _blank(id=uuid.uuid4().hex[:8], agent=agent, task=task, at=at,
-                     every=float(every) if every else None, once=once, days=days,
+                     every=every, once=once, days=days,
                      start=start, until=until, retries=retries, kind=kind, model=model,
                      reason=reason, watch=watch, debounce=debounce,
                      timeout=float(timeout or config.JOB_TIMEOUT), quiet=bool(quiet),
-                     show=show, check=check)
+                     show=show, check=check, task_id=task_id, thread=thread)
         _reschedule(job)
         _load()[job["id"]] = job
         _save()
@@ -468,6 +515,59 @@ def _check_watch(rec, watch, debounce):
     return path, debounce
 
 
+def _check_task(rec, task_id):
+    """A job links only to an open task on the agent's own side."""
+    task_id = (str(task_id).strip() if task_id else "") or None
+    if not task_id:
+        return None
+    from . import tasks, vault
+    task = tasks.get(task_id)
+    if not task or task.get("side") != vault.side_of(rec):
+        raise ValueError(f"there is no task {task_id} on your side")
+    if task.get("state") not in tasks.OPEN + ("mine", "held", "owed"):
+        raise ValueError(f"task {task_id} is closed, so it needs no reminder")
+    return task["id"]
+
+
+def on_task(event, payload):
+    """A job follows the task it reminds about. Ticked or dropped: a one-off job is removed and a
+    repeating one is switched off. Moved: a one-off job moves by the same time. A repeating job
+    keeps its clock time, because a daily check is not tied to one due time."""
+    payload = payload or {}
+    task = payload.get("task") or {}
+    what = payload.get("event")
+    if not task.get("id") or what not in ("ticked", "dismissed", "moved"):
+        return
+    with _lock:
+        linked = [j for j in _load().values() if j.get("task_id") == task["id"]]
+    shift = None
+    if what == "moved" and payload.get("from") and task.get("due"):
+        shift = task["due"] - payload["from"]
+    for job in linked:
+        try:
+            if what == "moved":
+                if job.get("once") and shift and job["once"] > clock.now():
+                    update(job["id"], once=max(clock.now() + 60, job["once"] + shift))
+            elif job.get("once"):
+                remove(job["id"])
+            elif job.get("enabled"):
+                update(job["id"], enabled=False)
+        except Exception:
+            log.exception("job %s did not follow task %s", job["id"], task["id"])
+
+
+def recover_closed_tasks():
+    """Apply task closures that reached disk before their job listeners ran."""
+    from . import tasks
+
+    with tasks._lock:
+        linked = {job["task_id"] for job in all() if job.get("task_id")}
+        for task_id in linked:
+            task = tasks.get(task_id)
+            if not task or task["state"] not in tasks.OPEN + ("mine", "held", "owed"):
+                on_task("tasks", {"event": "dismissed", "task": {"id": task_id}})
+
+
 def _check_command(check):
     check = (check or "").strip() or None
     if check and len(check) > 2000:
@@ -477,12 +577,14 @@ def _check_command(check):
 
 def update(job_id, **fields):
     allowed = {"task", "at", "every", "enabled", "timeout", "quiet", "days", "start", "until",
-               "retries", "kind", "model", "reason", "show", "check"}
+               "retries", "kind", "model", "reason", "show", "check", "once"}
     bad = set(fields) - allowed
     if bad:
         raise ValueError(f"cannot set {sorted(bad)}")
     if fields.get("at") and not AT.match(fields["at"]):
         raise ValueError("a time of day looks like 07:00")
+    if "every" in fields:
+        fields["every"] = _interval(fields["every"])
     if "check" in fields:
         fields["check"] = _check_command(fields["check"])
     if "days" in fields:
@@ -511,15 +613,68 @@ def update(job_id, **fields):
         if fields.get("enabled") and job.get("watch") and not job.get("enabled"):
             # Turned on again by hand: the brake starts its hour over.
             job["fires"] = []
+        if fields.get("enabled") and not job.get("enabled"):
+            # Its paused days are not missed runs.
+            job["checked"] = clock.now()
+        # An edit that does not touch the schedule keeps a pending retry's time. Rescheduling a
+        # one-off job waiting on its retry set next to None, and it never ran or left the list.
+        # Not a pause or an unpause: a retry held through a pause would fire late when he turned
+        # the job on again. Nor a retry whose time has passed.
+        held = job.get("next") if job.get("retrying") and not (
+            {"at", "every", "once", "days", "start", "until", "watch", "enabled"} & set(fields)) \
+            and (job.get("next") or 0) > clock.now() else None
         job.update(fields)
         if "at" in fields:
             job["every"] = job["once"] = job["watch"] = None
         if "every" in fields and fields["every"]:
             job["at"] = job["once"] = job["watch"] = None
         _reschedule(job)
+        if held:
+            job["next"] = held
         _save()
     _emit()
     return dict(job)
+
+
+def pause_future(job_id, undo=None):
+    """Pause a personal console job without stopping a run already in progress."""
+    from . import registry, vault
+    with _lock:
+        job = _load().get(job_id)
+        if not job:
+            return None
+        owner = registry.get(job.get("agent"))
+        if not owner or vault.side_of(owner) != "personal":
+            raise PermissionError("This job is not on the personal side.")
+        if job.get("task_id"):
+            raise ValueError("This reminder is managed with its task.")
+        if not (job.get("every") or job.get("at") or job.get("watch")) \
+                or job.get("once"):
+            raise ValueError("Only repeating jobs can be paused here.")
+        def fingerprint():
+            state = {key: value for key, value in job.items() if key != "_cost_pause"}
+            return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+        token = None
+        if undo is not None:
+            receipt = job.get("_cost_pause") or {}
+            if (not isinstance(undo, str) or not undo or receipt.get("token") != undo
+                    or clock.now() >= receipt.get("until", 0) or job.get("enabled")
+                    or receipt.get("state") != fingerprint()):
+                raise ValueError("This pause can no longer be undone.")
+            job.pop("_cost_pause", None)
+            job["enabled"] = True
+            _reschedule(job)
+        elif job.get("enabled"):
+            job["enabled"] = False
+            _reschedule(job)
+            token = uuid.uuid4().hex
+            job["_cost_pause"] = {"token": token, "until": clock.now() + 30, "state": fingerprint()}
+        _save()
+        result = {key: value for key, value in job.items() if key != "_cost_pause"}
+        if token:
+            result["undo_pause_token"] = token
+    _emit()
+    return result
 
 
 def remove(job_id):
@@ -572,7 +727,7 @@ def describe():
 # -- running ---------------------------------------------------------------------
 
 BRIEF = (
-    "[scheduled job {job_id}]\n\n"
+    "[scheduled job {job_id}]\nRun {attempt}.\n\n"
     "{task}\n\n"
     "When you have finished, end your reply with a line that is exactly `{ok}` or `{bad}`. "
     "Nothing but the platform reads that line, and without it the run is recorded as unclear "
@@ -618,23 +773,35 @@ def _check(job):
 
     A check that fails or hangs never skips: a broken check must cost a run, not hide the work.
     """
+    import os
+    import signal
     import subprocess
     from . import registry
     rec = registry.get(job["agent"]) or {}
     cmd = job["check"]
     try:
-        got = subprocess.run(["bash", "-c", cmd], cwd=rec.get("cwd") or None, text=True,
-                             capture_output=True, timeout=config.CHECK_TIMEOUT,
-                             stdin=subprocess.DEVNULL)
+        # errors="replace": a check that printed bytes that are not UTF-8 raised here, outside
+        # every except below, and the run died without a run, a log line or a report.
+        with subprocess.Popen(["bash", "-c", cmd], cwd=rec.get("cwd") or None, text=True,
+                              errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              stdin=subprocess.DEVNULL, start_new_session=True) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=config.CHECK_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
     except subprocess.TimeoutExpired:
         return (f"The job's check `{cmd}` did not finish in {config.CHECK_TIMEOUT:g} seconds, "
                 "so this run went ahead. Do the task in full.")
     except OSError as exc:
         return f"The job's check `{cmd}` could not start ({exc}). Do the task in full."
-    out = (got.stdout or "").strip()
-    if got.returncode != 0:
-        err = (got.stderr or out).strip()[-1000:]
-        return (f"The job's check `{cmd}` failed with exit code {got.returncode}, so this run "
+    out = (stdout or "").strip()
+    if proc.returncode != 0:
+        err = (stderr or out).strip()[-1000:]
+        return (f"The job's check `{cmd}` failed with exit code {proc.returncode}, so this run "
                 f"went ahead. Do the task in full.\n{err}")
     if not out:
         return None
@@ -652,12 +819,19 @@ def _skip(job, manual):
             if not manual:
                 live["retry_count"] = 0
                 live["retrying"] = False
+                live.pop("offline_since", None)
+                if _spent(live, clock.now()):
+                    _load().pop(job["id"], None)
             _save()
     _record({"ts": clock.now(), "job": job["id"], "agent": job["agent"], "ran": False,
              "outcome": "skipped", "seconds": 0, "manual": manual,
              "kind": job.get("kind") or "continuity"})
     log.info("job %s on %s: skipped, its check printed nothing", job["id"], job["agent"])
     _emit()
+
+
+# A fresh run whose claude never reached the API (fresh.NO_CONNECTION).
+NO_CONNECTION = "no connection"
 
 
 def _outcome_of(reply):
@@ -689,6 +863,9 @@ def _run_fresh(job):
     from . import fresh
     try:
         task = _task(job)
+        if job.get("offline_since"):
+            due = datetime.fromtimestamp(job["offline_since"]).strftime("%a %d %b %H:%M")
+            task = LATE_NOTE.format(due=due) + task
         if job.get("watch"):
             from . import registry, watch
             hint = WATCH_READ_HINT if fresh.read_rules(registry.get(job["agent"]) or {}, job) else ""
@@ -700,7 +877,9 @@ def _run_fresh(job):
         log.exception("job %s blew up", job["id"])
         return None, f"error: {exc}", {}
     reply = got.get("reply")
-    if reply is None:
+    if got.get("no_connection"):
+        outcome = NO_CONNECTION
+    elif reply is None:
         outcome = f"error: {got['error']}" if got.get("error") else "no reply"
     else:
         outcome = _outcome_of(reply)
@@ -720,48 +899,55 @@ def _run(job_id, manual=False):
     agent = job["agent"]
     kind = job.get("kind") or "continuity"
     extra = {}
-    if job.get("check"):
-        said = _check(job)
-        if said is None:
-            _skip(job, manual)
-            return
-        job["_checked"] = said
+    # Record the run before it waits for a check or a free slot.
+    status.job_started(job_id, agent)
+    try:
+        if job.get("check"):
+            said = _check(job)
+            if said is None:
+                _skip(job, manual)
+                return
+            job["_checked"] = said
 
-    if kind == "fresh":
-        # A fresh run leaves the agent alone: awake or asleep, its conversation is not touched.
-        # It still takes a slot, because a claude process costs memory whoever it belongs to.
-        with _slots:
-            status.job_started(job_id, agent)
-            started = clock.now()
-            log.info("job %s starting fresh for %s on %s", job_id, agent, job.get("model"))
-            reply, outcome, extra = _run_fresh(job)
-            status.job_finished(job_id)
-    else:
-        reply, outcome, started = _run_continuity(job, broker, cords)
+        if kind == "fresh":
+            # A fresh run leaves the agent alone and still takes a memory slot.
+            with _slots:
+                started = clock.now()
+                log.info("job %s starting fresh for %s on %s", job_id, agent, job.get("model"))
+                try:
+                    reply, outcome, extra = _run_fresh(job)
+                except Exception as exc:
+                    log.exception("job %s could not finish its fresh run", job_id)
+                    reply, outcome = None, f"error: {exc}"
+        else:
+            reply, outcome, started = _run_continuity(job, broker, cords)
+    finally:
+        status.job_finished(job_id)
     _finish(job, manual, started, reply, outcome, kind, extra)
 
 
 def _run_continuity(job, broker, cords):
     job_id, agent = job["id"], job["agent"]
-    with _slots:
+    with _lock:
+        agent_lock = _continuity_locks.setdefault(agent, threading.Lock())
+    # One job owns the wake and sleep for this conversation at a time.
+    with agent_lock, _slots:
         # Answer 43. Checked before the wake, because after the wake everything is awake and the
         # difference between "was already up" and "we woke it" is gone.
         was_awake = broker.awake(agent)
-        status.job_started(job_id, agent)
         started = clock.now()
         log.info("job %s starting on %s (%s)", job_id, agent,
                  "already awake" if was_awake else "waking it")
         try:
-            reply = cords.ask(agent, BRIEF.format(job_id=job_id, task=_task(job),
+            reply = cords.ask(agent, BRIEF.format(job_id=job_id, attempt=uuid.uuid4().hex[:12],
+                                                  task=_tagged(job, _task(job)),
                                                   ok=config.SUCCEEDED, bad=config.FAILED),
-                              timeout=job["timeout"])
+                              timeout=job["timeout"], cancel_held=True)
         except Exception as exc:
             log.exception("job %s blew up", job_id)
             reply, outcome = None, f"error: {exc}"
         else:
             outcome = _outcome_of(reply)
-        status.job_finished(job_id)
-
         # Answer 41. Put back exactly as found: a 3am job otherwise leaves 600 MB held until
         # morning, and an agent the operator had up stays up.
         if not was_awake:
@@ -795,7 +981,17 @@ def _finish(job, manual, started, reply, outcome, kind, extra):
                 live["fails"] += 1
             if not manual:
                 _reschedule(live)
-                if outcome == "succeeded":
+                if outcome != NO_CONNECTION:
+                    live.pop("offline_since", None)
+                if outcome == NO_CONNECTION:
+                    # Every hour until the internet is back, whatever retries says. The next
+                    # scheduled run is used instead when it comes sooner.
+                    live["offline_since"] = live.get("offline_since") or started
+                    live["retrying"] = True
+                    soon = clock.now() + OFFLINE_RETRY_SECONDS
+                    if not live.get("next") or soon < live["next"]:
+                        live["next"] = soon
+                elif outcome == "succeeded":
                     live["retry_count"] = 0
                 elif live.get("retry_count", 0) < live.get("retries", 0):
                     # Again in a quarter of an hour, before the next scheduled time.
@@ -813,14 +1009,16 @@ def _finish(job, manual, started, reply, outcome, kind, extra):
              **extra})
     log.info("job %s on %s: %s in %.0fs", job_id, agent, outcome, clock.now() - started)
     # Written before the change goes out, so a chat that reads on the change finds the card.
-    to_chat = kind == "fresh" and (live or job).get("show") == "chat"
+    # A run that never reached the API did nothing: no card for him, nothing for the agent.
+    to_chat = (kind == "fresh" and (live or job).get("show") == "chat"
+               and outcome != NO_CONNECTION)
     if to_chat:
         _show(job, started, outcome, reply)
     _emit()
     _report(job, outcome, reply)
     # The agent knows what he knows: a result shown to him in the chat reaches the agent too, with
-    # his next message (The owner, 21 October 2026: "agent should know what i know, and vice versa").
-    if kind == "fresh":
+    # his next message.
+    if kind == "fresh" and outcome != NO_CONNECTION:
         _tell_agent(job, outcome, reply, extra.get("file"))
 
 
@@ -851,18 +1049,19 @@ def _show(job, started, outcome, reply):
     row = {"id": uuid.uuid4().hex[:10], "at": started, "shown_at": clock.now(), "job": job["id"],
            "name": _name(job["task"]), "outcome": outcome,
            "text": "\n".join(lines).strip() or "Nothing came back."}
-    with open(config.SHOWN_DIR / f"{job['agent']}.jsonl", "a") as fh:
-        fh.write(json.dumps(row) + "\n")
+    with _history_lock:
+        logs.append_row(config.SHOWN_DIR / f"{job['agent']}.jsonl", json.dumps(row), durable=True)
 
 
 def shown(agent, count=50):
     """GET /api/agents/<id>/shown: the job results shown in this agent's chat, newest last."""
     try:
-        lines = (config.SHOWN_DIR / f"{agent}.jsonl").read_text().splitlines()
+        with (config.SHOWN_DIR / f"{agent}.jsonl").open(encoding="utf-8") as history:
+            lines = deque(history, maxlen=count)
     except FileNotFoundError:
         return []
     out = []
-    for line in lines[-count:]:
+    for line in lines:
         try:
             out.append(json.loads(line))
         except ValueError:
@@ -890,7 +1089,15 @@ def _tell_agent(job, outcome, reply, transcript=None):
     # The whole run is on disk. Its address is enough: the agent reads it only if it wants more.
     where = f"\nTranscript: {transcript}" if transcript else ""
     broker.leave(job["agent"], f"[Your scheduled job {job['id']}, a fresh run: {outcome}]\n"
-                               f"Task: {first}{where}\n\n{body}")
+                               + _tagged(job, "")
+                               + f"Task: {first}{where}\n\n{body}")
+
+
+def _tagged(job, text):
+    """A tagged job's message starts a line with its thread's mark, so the chat files it there."""
+    from . import threads
+    mark = threads.tag(job.get("thread"), job.get("agent"))
+    return f"{mark}\n{text}" if mark else text
 
 
 def run_now(job_id):
@@ -902,9 +1109,25 @@ def run_now(job_id):
     job = get(job_id)
     if not job:
         return f"no job called {job_id}"
-    threading.Thread(target=_run, args=(job_id, True), name=f"job-{job_id}",
-                     daemon=True).start()
+    with _lock:
+        if job_id in _running:
+            return f"{job_id} on {job['agent']} is running already"
+        if not _start_run(job_id, manual=True):
+            return f"could not start {job_id} on {job['agent']}"
     return f"running {job_id} on {job['agent']} now"
+
+
+def _start_run(job_id, manual=False):
+    """Start a reserved job while the scheduler lock is held."""
+    _running.add(job_id)
+    try:
+        threading.Thread(target=_run_once, args=(job_id, manual), name=f"job-{job_id}",
+                         daemon=True).start()
+    except RuntimeError as exc:
+        _running.discard(job_id)
+        log.warning("job %s could not start its worker: %s", job_id, exc)
+        return False
+    return True
 
 
 # -- starting up -----------------------------------------------------------------
@@ -921,28 +1144,60 @@ def catch_up():
 
     # Answer 33 first: a job that was in flight when the daemon stopped did not finish, whatever
     # its last recorded outcome says.
-    for job_id, row in status.jobs_interrupted().items():
+    interrupted = status.jobs_interrupted(clear=False)
+    for job_id, row in interrupted.items():
         job = get(job_id)
         name = job["task"][:80] if job else job_id
         with _lock:
             live = _load().get(job_id)
-            if live:
+            if live and live.get("_last_interrupted") != row.get("started", 0):
+                live.pop("_place_pending", None)
                 live["last_outcome"] = "missed"
                 live["missed"] += 1
+                live["_last_interrupted"] = row.get("started", 0)
                 _save()
         notes.append(f"{row.get('agent')} — job {job_id} was interrupted by a restart\n{name}\n"
                      f"/rerun {job_id}")
 
     for job in all():
+        if job.get("_place_pending"):
+            with _lock:
+                live = _load().get(job["id"])
+                if live:
+                    live.pop("_place_pending", None)
+                    live["last_outcome"] = "missed"
+                    live["missed"] += 1
+                    _save()
+            notes.append(f"{job['agent']}: place job {job['id']} was interrupted before it ran\n"
+                         f"{job['task'][:100]}\n/rerun {job['id']} to run it now")
         if not job["enabled"]:
+            # Paused: its runs are not missed, they are off. Without this, a job paused for a
+            # week and turned on again reported "missed 7 runs" at the next restart.
+            with _lock:
+                live = _load().get(job["id"])
+                if live:
+                    live["checked"] = now
+                    _save()
             continue
         since = max(job.get("last_fire") or 0, job.get("checked") or 0,
                     job.get("created") or 0)
         count = _due_between(job, since, now)
+        next_due = job.get("next")
+        missed_retry = job.get("retrying") and next_due and next_due <= now
+        # A manual run updates last_fire but keeps the next scheduled time.
+        if not count and not job.get("retrying") and next_due and next_due <= now:
+            count = 1
         if count:
+            if missed_retry:
+                scheduled = _next_after(job, since)
+                if scheduled is None or next_due < scheduled:
+                    count += 1
             with _lock:
                 live = _load().get(job["id"])
                 if live:
+                    if missed_retry:
+                        live.update(retrying=False, retry_count=0)
+                        live.pop("offline_since", None)
                     live["last_outcome"] = "missed"
                     live["missed"] += count
                     live["checked"] = now
@@ -960,6 +1215,16 @@ def catch_up():
                 live = _load().get(job["id"])
                 if live:
                     live["checked"] = now
+                    # A retry due while the laptop was off would run the moment it starts,
+                    # hours late. Missed runs never fire late, retries included.
+                    if missed_retry:
+                        live.update(retrying=False, retry_count=0)
+                        live.pop("offline_since", None)
+                        live["next"] = None
+                        live["last_outcome"] = "missed"
+                        live["missed"] += 1
+                        notes.append(f"{job['agent']} — job {job['id']} missed its retry\n"
+                                     f"{job['task'][:100]}\n/rerun {job['id']} to run it now")
                     if not live.get("next"):
                         _reschedule(live, now)
                     _save()
@@ -968,6 +1233,8 @@ def catch_up():
         log.info("startup: %d missed or interrupted job(s)", len(notes))
         for note in notes:
             telegram.notify(note)
+    for job_id in interrupted:
+        status.job_finished(job_id)
     _emit()
     return notes
 
@@ -986,6 +1253,15 @@ def _tick():
             live = _load().get(job["id"])
             if not live or live.get("next") != job["next"]:
                 continue
+            if job["id"] in _running:
+                # The last run is still going. An every-5-minutes job whose run took ten ran
+                # twice at once: two sessions doing the same work. This turn is skipped.
+                _reschedule(live, now)
+                _save()
+                log.info("job %s on %s: skipped, its last run is still going", job["id"],
+                         job.get("agent"))
+                continue
+            before = dict(live)
             live["last_fire"] = now
             # A scheduled run starts a fresh round of retries; a retry keeps counting.
             if live.get("retrying"):
@@ -993,9 +1269,28 @@ def _tick():
             else:
                 live["retry_count"] = 0
             _reschedule(live, now)
-            _save()
-        threading.Thread(target=_run, args=(job["id"],), name=f"job-{job['id']}",
-                         daemon=True).start()
+            started = False
+            try:
+                _save()
+                started = _start_run(job["id"])
+            finally:
+                if not started:
+                    live.clear()
+                    live.update(before)
+            if not started:
+                _save()
+
+
+# The jobs with a run going now, started by the scheduler.
+_running = set()
+
+
+def _run_once(job_id, manual=False):
+    try:
+        _run(job_id, manual) if manual else _run(job_id)
+    finally:
+        with _lock:
+            _running.discard(job_id)
 
 
 def _loop():
@@ -1011,6 +1306,8 @@ def _loop():
 
 def start():
     _stop.clear()
+    from . import tasks
+    tasks.on_change(on_task)
     with _lock:
         for job in _load().values():
             if job["enabled"] and not job.get("next"):
@@ -1031,7 +1328,9 @@ def reset():
     global _jobs, _slots
     with _lock:
         _jobs = None
+        _continuity_locks.clear()
     _listeners.clear()
     _stop.set()
     _stop.clear()
+    _running.clear()
     _slots = threading.BoundedSemaphore(config.WAKE_AT_ONCE)

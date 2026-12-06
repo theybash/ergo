@@ -1,18 +1,27 @@
-/* The agent's options, from a long press on its card: the same six the chat header's menu has,
+/* The agent's options, from a long press on its card: the chat header menu's six, plus
+   Proactive,
    without opening the chat. Opening the chat to reach them meant scrolling to the very top of
    the conversation, and that loads older messages on the way. Back, a tap outside or a choice
    closes it. */
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import cc from '../../data/api'
 import useBackClose from '../../shell/useBackClose'
-import { askApp, inApp } from '../../shell/native'
+import { floatAgent, inApp } from '../../shell/native'
 
 export default function AgentSheet({ agent, onClose, onSlept }) {
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
   useBackClose(true, onClose)
+  /* Proactive mode for this agent: null until the daemon answers, then true or false. */
+  const [pro, setPro] = useState(null)
+  useEffect(function () {
+    let live = true
+    cc.proactive().then(function (r) { if (live) { setPro((r.agents || []).includes(agent.id)) } })
+      .catch(function () {})
+    return function () { live = false }
+  }, [agent.id])
 
   async function run(what, go) {
     setBusy(true)
@@ -52,12 +61,13 @@ export default function AgentSheet({ agent, onClose, onSlept }) {
     }],
     ['Stop task', function () { run('Stop', function () { return cc.stop(agent.id) }) }],
     ['Rename', rename],
+    /* Proactive: it prepares follow ups before offering them. Off removes it completely. */
+    ...(pro === null ? [] : [[pro ? 'Stop proactive' : 'Make proactive', function () {
+      run('Proactive', function () { return cc.setProactive(agent.id, !pro) })
+    }]]),
     /* Float mode, as in the chat's menu: the face on the edge over every app (Android app only). */
     ...(inApp() ? [['Float', function () {
-      run('Float', async function () {
-        const got = await askApp('float', { agent: agent.id, name: agent.name })
-        if (got && got.why === 'overlay') { throw new Error('turn on "Display over other apps" for Ergo in Android settings') }
-      })
+      run('Float', function () { return floatAgent(agent) })
     }]] : []),
     ['Hide', function () { run('Hide', function () { return cc.hide(agent.id) }) }],
   ]

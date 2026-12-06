@@ -13,7 +13,7 @@ const TABS = [
   { id: 'fleet', label: 'Fleet' },
   { id: 'chat', label: 'Chat' },
   { id: 'feed', label: 'Feed' },
-  { id: 'insights', label: 'Insights' },
+  { id: 'insights', label: 'Tasks' },
   { id: 'memory', label: 'Memory' },
   // Config holds Integrations and Health, so the strip has five pills, the same five tabs the
   // phone bar has.

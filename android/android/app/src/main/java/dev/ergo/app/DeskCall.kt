@@ -32,7 +32,7 @@ import org.json.JSONObject
    the front desk call, and he says what is urgent first. Decline, or 45 seconds unanswered, leaves it as a
    missed call; the item stays in his inbox and the front desk brings it up on the next call.
 
-   The ring comes on the notices' stream digest. The full screen needs "full-screen notifications"
+   The ring comes by Firebase push (CallPush), and on the notices' stream digest. The full screen needs "full-screen notifications"
    allowed for Ergo on Android 14; without it the call still rings as a heads-up notification. */
 object DeskCall {
 
@@ -44,20 +44,33 @@ object DeskCall {
     const val EXTRA_MORE = "ring_more"
     const val EXTRA_AGENT_ID = "ring_agent_id"
     const val EXTRA_ID = "ring_id"
+    const val EXTRA_KEY = "ring_key"
     private var rang: String? = null
+    private val seenRings = LinkedHashSet<String>()
+    /* The last ring, for the NativeCall spike: a headset or watch answer finds it here. */
+    var lastRing: JSONObject? = null
+        private set
     /* The ring notification as last posted, while it rings, so the call screen can take its banner
        down while it shows and put it back if he leaves without answering. */
     private var ringing: android.app.Notification? = null
     private var player: android.media.MediaPlayer? = null
     private var buzz: Vibrator? = null
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
-    private val quiet = Runnable { ringer(null, false) }
+    private val quiet = Runnable {
+        ringing = null
+        ringer(null, false)
+        IncomingCall.close()
+    }
+
+    fun isRinging(key: String?) = key != null && key == rang && ringing != null
 
     /* The ringtone and the buzz, played by Ergo itself and looped until the call is answered,
        declined or missed, the way WhatsApp rings. A notification's own sound was cut short by
        ColorOS after about twenty seconds. Silent and vibrate modes are obeyed. */
     private fun ringer(ctx: Context?, on: Boolean) {
         main.removeCallbacks(quiet)
+        try { keys?.release() } catch (_: Throwable) {}
+        keys = null
         try { player?.stop() } catch (_: Throwable) {}
         try { player?.release() } catch (_: Throwable) {}
         try { buzz?.cancel() } catch (_: Throwable) {}
@@ -100,7 +113,91 @@ object DeskCall {
                 android.util.Log.i("CCCall", "no vibration: $e")
             }
         }
+        listenForVolumeKeys(ctx)
         main.postDelayed(quiet, 45_000)
+    }
+
+    /* A volume key silences the ring, the way a phone call's does: the sound and the buzz stop,
+       the call screen and the notification stay, and Answer still works until the 45 seconds end.
+       With the call screen in front it takes the key itself (IncomingCall.onKeyDown); without
+       it, this session gets the keys, as the alarm's does. */
+    private var keys: android.media.session.MediaSession? = null
+
+    private fun listenForVolumeKeys(ctx: Context) {
+        keys = try {
+            android.media.session.MediaSession(ctx, "ErgoCall").apply {
+                setPlaybackToRemote(object : android.media.VolumeProvider(VOLUME_CONTROL_RELATIVE, 10, 5) {
+                    override fun onAdjustVolume(direction: Int) {
+                        if (direction != 0) main.post { silence() }
+                    }
+                })
+                setPlaybackState(android.media.session.PlaybackState.Builder()
+                    .setState(android.media.session.PlaybackState.STATE_PLAYING, 0, 1f).build())
+                isActive = true
+            }
+        } catch (e: Throwable) {
+            android.util.Log.i("CCCall", "no volume keys: $e")
+            null
+        }
+    }
+
+    /* Sound and buzz off; the ring itself goes on, so it can still be answered. */
+    fun silence() {
+        try { player?.stop() } catch (_: Throwable) {}
+        try { player?.release() } catch (_: Throwable) {}
+        try { buzz?.cancel() } catch (_: Throwable) {}
+        player = null
+        buzz = null
+        try { keys?.release() } catch (_: Throwable) {}
+        keys = null
+    }
+
+    /* A phone call shows as MODE_IN_CALL. A WhatsApp or Ergo call shows as MODE_IN_COMMUNICATION,
+       which some apps leave set after the call ends, so that one counts only while the microphone
+       is in use. No permission is needed for either. */
+    private fun onAnotherCall(ctx: Context): Boolean = try {
+        val audio = ctx.getSystemService(AudioManager::class.java)
+        when (audio.mode) {
+            AudioManager.MODE_IN_CALL, AudioManager.MODE_CALL_SCREENING -> true
+            AudioManager.MODE_IN_COMMUNICATION -> audio.activeRecordingConfigurations.isNotEmpty()
+            else -> false
+        }
+    } catch (_: Throwable) { false }
+
+    private fun busyNotice(ctx: Context, who: String) {
+        try {
+            val open = PendingIntent.getActivity(ctx, 45,
+                Intent(ctx, ConsoleActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE)
+            val n = NotificationCompat.Builder(ctx, channel(ctx))
+                .setSmallIcon(R.drawable.ic_note)
+                .setContentTitle("$who called while you were on a call")
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .setSilent(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .build()
+            ctx.getSystemService(NotificationManager::class.java).notify("desk-busy", NOTE + 1, n)
+        } catch (e: Throwable) {
+            android.util.Log.i("CCCall", "no busy notice: $e")
+        }
+    }
+
+    /* Tells the laptop how the ring ended: "/callback", "/decline" or "/busy". */
+    fun tell(path: String, id: String) {
+        if (id.isBlank()) return
+        Thread {
+            try {
+                val conn = java.net.URL(Daemon.phone + path).openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 5000; conn.readTimeout = 8000
+                conn.requestMethod = "POST"; conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.outputStream.use { it.write(org.json.JSONObject().put("id", id).toString().toByteArray()) }
+                conn.responseCode
+                conn.disconnect()
+            } catch (e: Throwable) {
+                android.util.Log.i("CCCall", "$path did not reach the laptop: $e")
+            }
+        }.start()
     }
 
     /* The call's notification category. It has no sound of its own: Ergo rings itself. If it
@@ -136,12 +233,26 @@ object DeskCall {
         return id
     }
 
-    /* A ring from the digest. Each one rings once. */
+    /* A ring from the digest or from a Firebase push (CallPush). Each one rings once: both carry
+       the daemon's call id, and whichever comes second is the same call. */
     fun ring(ctx: Context, r: JSONObject) {
         val id = r.optString("id")
-        val key = id + ":" + r.optString("at")
-        if (id.isBlank() || key == rang) return
+        val key = r.optString("call").ifBlank { id + ":" + r.optString("at") }
+        if (id.isBlank() || !seenRings.add(key)) return
+        if (seenRings.size > 32) seenRings.remove(seenRings.first())
+        Diagnosis.init(ctx)
+        Diagnosis.record("call_ring", mapOf("call_key" to Diagnosis.callKey(r.optString("call"))))
+        // On another call (a phone call, WhatsApp, or an Ergo call): no ring. The laptop hears
+        // "busy", the calling agent knows, and a quiet notice says who tried.
+        if (onAnotherCall(ctx)) {
+            Diagnosis.record("call_busy", mapOf("call_key" to Diagnosis.callKey(r.optString("call"))))
+            val who = r.optString("agent").ifBlank { "Ergo" }.replace('-', ' ').replaceFirstChar { it.uppercase() }
+            busyNotice(ctx, who)
+            tell("/busy", id)
+            return
+        }
         rang = key
+        lastRing = r
         val nm = ctx.getSystemService(NotificationManager::class.java)
         val channelId = channel(ctx)
         // The daemon sends the agent's own name. A ring with none is Ergo's.
@@ -150,19 +261,18 @@ object DeskCall {
         val text = r.optString("text")
         val more = if (count > 1) "and ${count - 1} more · " else ""
 
-        val answer = PendingIntent.getActivity(ctx, 41,
-            Intent(ctx, MainActivity::class.java).putExtra(MainActivity.EXTRA_GO, "voice")
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val decline = PendingIntent.getActivity(ctx, 42,
-            Intent(ctx, IncomingCall::class.java).putExtra("decline", true)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val screen = PendingIntent.getActivity(ctx, 43,
-            Intent(ctx, IncomingCall::class.java).putExtra(EXTRA_TEXT, text).putExtra(EXTRA_AGENT, agent).putExtra(EXTRA_MORE, more).putExtra(EXTRA_ID, id)
-                .putExtra(EXTRA_AGENT_ID, r.optString("agent_id"))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_USER_ACTION),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        fun incoming(action: String): Intent =
+            Intent(ctx, IncomingCall::class.java)
+                .setData(Uri.Builder().scheme("ergo").authority("ring").appendPath(key).appendPath(action).build())
+                .putExtra(EXTRA_KEY, key).putExtra(EXTRA_ID, id)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val show = incoming("show").putExtra(EXTRA_TEXT, text).putExtra(EXTRA_AGENT, agent)
+            .putExtra(EXTRA_MORE, more).putExtra(EXTRA_AGENT_ID, r.optString("agent_id"))
+            .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION)
+        val immutable = PendingIntent.FLAG_IMMUTABLE
+        val answer = PendingIntent.getActivity(ctx, 41, incoming("answer").putExtra("answer", true), immutable)
+        val decline = PendingIntent.getActivity(ctx, 42, incoming("decline").putExtra("decline", true), immutable)
+        val screen = PendingIntent.getActivity(ctx, 43, show, immutable)
         val caller = Person.Builder().setName(agent).setImportant(true).build()
         val n = NotificationCompat.Builder(ctx, channelId)
             .setSmallIcon(R.drawable.ic_note)
@@ -178,8 +288,7 @@ object DeskCall {
             .setTimeoutAfter(45_000)
             .setStyle(NotificationCompat.CallStyle.forIncomingCall(caller, decline, answer))
             .addAction(0, "Call back in 10", PendingIntent.getActivity(ctx, 44,
-                Intent(ctx, IncomingCall::class.java).putExtra("callback", true).putExtra(EXTRA_ID, id)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+                incoming("callback").putExtra("callback", true), immutable))
             .build()
         // The sound and the buzz are Ergo's own, looped until answered; the notification only shows.
         // And a call the phone system knows about, so a headset or watch can answer it too.
@@ -191,12 +300,12 @@ object DeskCall {
             android.util.Log.i("CCCall", "notifications are not allowed: $e")
         }
         ringer(ctx, true)
+        // While it rings, the network and the console get ready, so Answer connects at once.
+        CallWarm.start(ctx, r)
         // And the call screen opened directly as well. Android allows it while the bubble is on
         // screen; when it is not allowed, the full-screen notification above is the way in.
         try {
-            ctx.startActivity(Intent(ctx, IncomingCall::class.java).putExtra(EXTRA_TEXT, text)
-                .putExtra(EXTRA_AGENT, agent).putExtra(EXTRA_MORE, more).putExtra(EXTRA_ID, id).putExtra(EXTRA_AGENT_ID, r.optString("agent_id"))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_USER_ACTION))
+            ctx.startActivity(show)
         } catch (e: Throwable) {
             android.util.Log.i("CCCall", "the call screen did not open by itself: $e")
         }
@@ -278,6 +387,11 @@ object DeskCall {
    minutes" under them. Drawn natively, so it never waits on a page to load behind the lock screen. */
 class IncomingCall : Activity() {
 
+    companion object {
+        private var open: java.lang.ref.WeakReference<IncomingCall>? = null
+        fun close() { open?.get()?.finish() }
+    }
+
     private val bg = Color.parseColor("#0F0E0D")
     private val ink = Color.parseColor("#EBE6DF")
     private val dim = Color.parseColor("#A8A29E")
@@ -289,9 +403,35 @@ class IncomingCall : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        open = java.lang.ref.WeakReference(this)
+        showRing()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // A stale notification must not close the screen for a newer ring.
+        if (!DeskCall.isRinging(intent.getStringExtra(DeskCall.EXTRA_KEY))) return
+        setIntent(intent)
+        showRing()
+    }
+
+    override fun onDestroy() {
+        if (open?.get() === this) open = null
+        super.onDestroy()
+    }
+
+    private fun showRing() {
+        if (!DeskCall.isRinging(intent?.getStringExtra(DeskCall.EXTRA_KEY))) {
+            finish()
+            return
+        }
         val id = intent?.getStringExtra(DeskCall.EXTRA_ID) ?: ""
         if (intent?.getBooleanExtra("decline", false) == true) {
-            DeskCall.stop(this); DeskTelecom.declined(); finish(); return
+            DeskCall.stop(this); DeskTelecom.declined(); NativeCall.drop(); tell("/decline", id); finish(); return
+        }
+        // The notification's Answer, with the NativeCall spike on.
+        if (intent?.getBooleanExtra("answer", false) == true) {
+            answer(); return
         }
         if (intent?.getBooleanExtra("callback", false) == true) {
             callBack(id); finish(); return
@@ -309,7 +449,7 @@ class IncomingCall : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            // One flat colour. The owner, 25 October 2026: gradients look sloppy.
+            // One flat colour. gradients look sloppy.
             setBackgroundColor(bg)
             setPadding(0, dp(88f).toInt(), 0, dp(40f).toInt())
         }
@@ -363,7 +503,15 @@ class IncomingCall : Activity() {
         // the ring names its agent.
         fun third() = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         val agentId = intent?.getStringExtra(DeskCall.EXTRA_AGENT_ID).orEmpty()
-        row.addView(round("Decline", rose, 135f) { DeskCall.stop(this); DeskTelecom.declined(); finish() }, third())
+        row.addView(round("Decline", rose, 135f) {
+            if (DeskCall.isRinging(intent?.getStringExtra(DeskCall.EXTRA_KEY))) {
+                DeskCall.stop(this)
+                DeskTelecom.declined()
+                NativeCall.drop()
+                tell("/decline", id)
+            }
+            finish()
+        }, third())
         if (agentId.isNotBlank()) row.addView(round("Prompt", dim, 0f, R.drawable.ic_prompt) { prompt(agentId, words) }, third())
         row.addView(round("Answer", mint, 0f) { answer() }, third())
         root.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -387,36 +535,59 @@ class IncomingCall : Activity() {
     }
 
     private fun answer() {
+        if (!DeskCall.isRinging(intent?.getStringExtra(DeskCall.EXTRA_KEY))) { finish(); return }
+        Diagnosis.record("call_answer", mapOf("call_key" to Diagnosis.callKey(DeskCall.lastRing?.optString("call"))))
+        // The NativeCall spike: with its switch on and the ring prepared, the call starts here,
+        // over the lock screen, with no page to load and no unlock to wait for.
+        if (NativeCall.canAnswer(this)) {
+            DeskCall.stop(this)
+            if (NativeCall.answer(this)) { finish(); return }
+        }
         DeskCall.stop(this)
         val km = getSystemService(KeyguardManager::class.java)
         val open = {
-            startActivity(Intent(this, MainActivity::class.java).putExtra(MainActivity.EXTRA_GO, "voice")
+            startActivity(Intent(this, ConsoleActivity::class.java).putExtra(ConsoleActivity.EXTRA_GO, "voice")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
             finish()
         }
         // A locked phone asks to be unlocked first; the call opens once it is.
         if (Build.VERSION.SDK_INT >= 26 && km.isKeyguardLocked) {
+            // Every outcome opens the app: only success did before, so a cancelled or failed
+            // unlock could swallow the tap.
+            var done = false
+            val once = { if (!done) { done = true; open() } }
             km.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
-                override fun onDismissSucceeded() = open()
+                override fun onDismissSucceeded() = once()
+                override fun onDismissCancelled() = once()
+                override fun onDismissError() = once()
             })
         } else open()
     }
 
     /* Prompt: the call is declined, and the agent's own chat opens with the call's sentence
-       quoted above the message box, as Prompt on an offer card does (The owner, 22 October 2026). */
+       quoted above the message box, as Prompt on an offer card does. */
     private fun prompt(agent: String, words: String) {
+        if (!DeskCall.isRinging(intent?.getStringExtra(DeskCall.EXTRA_KEY))) { finish(); return }
         DeskCall.stop(this)
         DeskTelecom.declined()
+        NativeCall.drop()
+        tell("/decline", intent?.getStringExtra(DeskCall.EXTRA_ID).orEmpty())
         val km = getSystemService(KeyguardManager::class.java)
         val open = {
-            startActivity(Intent(this, MainActivity::class.java).putExtra(MainActivity.EXTRA_GO, "chat:$agent")
-                .putExtra(MainActivity.EXTRA_PIN, words)
+            startActivity(Intent(this, ConsoleActivity::class.java).putExtra(ConsoleActivity.EXTRA_GO, "chat:$agent")
+                .putExtra(ConsoleActivity.EXTRA_PIN, words)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
             finish()
         }
         if (Build.VERSION.SDK_INT >= 26 && km.isKeyguardLocked) {
+            // Every outcome opens the app: only success did before, so a cancelled or failed
+            // unlock could swallow the tap.
+            var done = false
+            val once = { if (!done) { done = true; open() } }
             km.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
-                override fun onDismissSucceeded() = open()
+                override fun onDismissSucceeded() = once()
+                override fun onDismissCancelled() = once()
+                override fun onDismissError() = once()
             })
         } else open()
     }
@@ -425,21 +596,22 @@ class IncomingCall : Activity() {
        then. Sent off the main thread; if the laptop cannot be reached, the item still waits in
        the inbox for the front desk's next call. */
     private fun callBack(id: String) {
+        if (!DeskCall.isRinging(intent?.getStringExtra(DeskCall.EXTRA_KEY))) return
         DeskCall.stop(this)
         DeskTelecom.declined()
-        if (id.isBlank()) return
-        Thread {
-            try {
-                val conn = java.net.URL(Daemon.phone + "/callback").openConnection() as java.net.HttpURLConnection
-                conn.connectTimeout = 5000; conn.readTimeout = 8000
-                conn.requestMethod = "POST"; conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/json")
-                conn.outputStream.use { it.write(org.json.JSONObject().put("id", id).toString().toByteArray()) }
-                conn.responseCode
-                conn.disconnect()
-            } catch (e: Throwable) {
-                android.util.Log.i("CCCall", "call back did not reach the laptop: $e")
-            }
-        }.start()
+        NativeCall.drop()
+        tell("/callback", id)
+    }
+
+    /* Before 9 Nov 2026 Decline only stopped the ring here, so the daemon still sent "Missed
+       call" a minute later. */
+    private fun tell(path: String, id: String) = DeskCall.tell(path, id)
+
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
+        if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP) {
+            DeskCall.silence()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
     }
 }

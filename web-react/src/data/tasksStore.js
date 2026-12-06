@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import { tasks as fetchTasks } from './api'
+import { tellApp } from '../shell/native'
 import { onTasks, subscribe as fleetSubscribe } from './fleetStore'
 
 /* The task cards agents offer, kept current by the one fleet stream.
@@ -16,6 +17,7 @@ const OPEN = ['offered', 'waiting_remind', 'yes', 'talking']
 
 let snap = { list: [], loaded: false, error: null }
 let started = 0
+let changesDuringLoad = null
 let users = 0
 let offStream = null
 let offFleet = null
@@ -23,6 +25,7 @@ const listeners = new Set()
 
 function set(next) {
   snap = { ...snap, ...next }
+  if (next.list) { tellApp('widgetsChanged') }
   for (const fn of listeners) fn()
 }
 
@@ -44,15 +47,28 @@ function order(list) {
 
 function load() {
   started = Date.now()
+  const changes = new Map()
+  changesDuringLoad = changes
   fetchTasks().then(
-    function (d) { set({ list: order(d.tasks || []), loaded: true, error: null }) },
-    function (e) { set({ loaded: true, error: e.message }) },
+    function (d) {
+      if (changesDuringLoad !== changes) { return }
+      changesDuringLoad = null
+      const tasks = new Map((d.tasks || []).map(function (task) { return [task.id, task] }))
+      for (const [id, task] of changes) { tasks.set(id, task) }
+      set({ list: order([...tasks.values()]), loaded: true, error: null })
+    },
+    function (e) {
+      if (changesDuringLoad !== changes) { return }
+      changesDuringLoad = null
+      set({ loaded: true, error: e.message })
+    },
   )
 }
 
 /* One card, as the daemon sent it, in place of the one held. */
 export function merge(task) {
   if (!task || !task.id) { return }
+  changesDuringLoad?.set(task.id, task)
   const rest = snap.list.filter(function (t) { return t.id !== task.id })
   set({ list: order(rest.concat([task])) })
 }
@@ -73,6 +89,7 @@ export function subscribe(fn) {
     listeners.delete(fn)
     users -= 1
     if (users === 0) {
+      changesDuringLoad = null
       if (offStream) { offStream() }
       if (offFleet) { offFleet() }
       offStream = offFleet = null

@@ -36,6 +36,7 @@ import subprocess
 import threading
 import time
 import urllib.parse
+from pathlib import Path
 
 from . import clock, config, logs, untrusted
 
@@ -44,7 +45,10 @@ log = logs.get(__name__)
 IDLE_SECONDS = 10 * 60
 MAX_RUNNING = 5
 MAX_TABS = 4
-DISPLAY = ":91"
+DISPLAYS = config.desktop_displays()
+# Chrome closes after IDLE_SECONDS unused, to save memory ("close chrome
+# after 10m it will preserve ram"). Watching the Desktop tab counts as use.
+KEEP_OPEN = False
 SCREEN = (1366, 900)
 STEP_TIMEOUT = 30.0
 LOAD_TIMEOUT = 20.0
@@ -63,8 +67,12 @@ CONTEXT = {"heading", "alert", "dialog", "alertdialog", "status"}
 _lock = threading.RLock()
 _browsers = {}          # agent id -> Browser, its view into its side's Chrome
 _chromes = {}           # side -> Chrome
-_xvfb = None
+_procs = {}             # side -> the last Chrome process started for it, maybe still closing
+_xvfb = {}
 _reaper = None
+_steps = {}             # agent id -> Lock: one step at a time in its browser, a login typing whole
+# How long a browser step waits for a login being typed in the same browser to end.
+STEP_WAIT = 60.0
 
 
 def chrome_binary():
@@ -93,15 +101,17 @@ def _profile(name):
     return path
 
 
-def _ensure_display():
-    """One virtual screen for every agent's window. Each window is drawn and captured on its own,
-    so they may overlap on it freely."""
-    global _xvfb
+def display_of(side):
+    return DISPLAYS[side]
+
+
+def _ensure_display(display):
+    """Start or reuse the virtual screen for the requested side."""
     with _lock:
-        if _xvfb and _xvfb.poll() is None:
-            return DISPLAY
+        if _xvfb.get(display) and _xvfb[display].poll() is None:
+            return display
         # A screen left from an earlier daemon is reused while it lives; a dead one's lock is cleared.
-        num = DISPLAY.lstrip(":")
+        num = display.lstrip(":")
         lock = f"/tmp/.X{num}-lock"
         try:
             with open(lock) as fh:
@@ -111,7 +121,8 @@ def _ensure_display():
         if held:
             try:
                 os.kill(held, 0)
-                return DISPLAY
+                _window_manager(display)
+                return display
             except ProcessLookupError:
                 for stale in (lock, f"/tmp/.X11-unix/X{num}"):
                     try:
@@ -119,18 +130,84 @@ def _ensure_display():
                     except OSError:
                         pass
             except PermissionError:
-                raise RuntimeError(f"Another user holds the virtual screen {DISPLAY}.")
+                raise RuntimeError(f"Another user holds the virtual screen {display}.")
         binary = shutil.which("Xvfb")
         if not binary:
             raise RuntimeError("Xvfb is not installed, so there is no screen for a browser.")
-        _xvfb = subprocess.Popen(
-            [binary, DISPLAY, "-screen", "0", f"{SCREEN[0]}x{SCREEN[1]}x24", "-nolisten", "tcp"],
+        _xvfb[display] = proc = subprocess.Popen(
+            [binary, display, "-screen", "0", f"{SCREEN[0]}x{SCREEN[1]}x24", "-nolisten", "tcp"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(0.4)
-        if _xvfb.poll() is not None:
+        if proc.poll() is not None:
             raise RuntimeError("The virtual screen did not start.")
-        log.info("browsers: virtual screen up on %s", DISPLAY)
-        return DISPLAY
+        log.info("browsers: virtual screen up on %s", display)
+        _window_manager(display)
+        return display
+
+
+_wm = {}
+
+
+def _window_manager(display):
+    """A plain window manager and a grey background, so he can see, move and switch the windows
+    when he takes the screen over, and an empty screen does not look dead."""
+    proc = _wm.get(display)
+    if proc and proc.poll() is None:
+        return
+    env = dict(os.environ, DISPLAY=display)
+    root = shutil.which("xsetroot")
+    if root:
+        subprocess.run([root, "-solid", "#2a2826"], env=env, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=5, check=False)
+    wm = shutil.which("metacity")
+    if wm:
+        # One already running from an earlier daemon makes this one exit at once; that is fine.
+        _wm[display] = subprocess.Popen([wm, "--no-composite"], env=env, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def touch(side):
+    """A Desktop stream counts as activity for its side's Chrome."""
+    # No lock: it only stamps a time, and the screen stream calls it for every chunk, so it must
+    # never wait on a Chrome that is starting.
+    c = _chromes.get(side)
+    if c:
+        c.used = clock.now()
+
+
+def keep_open(side):
+    """Start the Desktop viewer's Chrome."""
+    # Waited for outside the lock, so nothing else waits behind it.
+    _old_chrome_gone(side)
+    with _lock:
+        c = _chromes.get(side)
+        if c and c.alive:
+            return
+        c = Chrome(side)
+        _chromes[side] = c
+        # The lock also protects an agent's first action from starting a second Chrome.
+        try:
+            c.start()
+            c.used = clock.now()
+        except Exception as exc:
+            log.info("browsers: %s Chrome did not start for the desktop: %s", side, exc)
+
+
+def _old_chrome_gone(side):
+    """Wait for the side's last Chrome process to exit, and kill it after 10 s. Started while the
+    old one was still shutting down, a new Chrome finds the profile locked, hands over to the old
+    one and exits: four starts in ten seconds on 7 October. The old one may be closing on another
+    thread, already gone from _chromes, so its process is kept in _procs. Callers wait here before
+    they take _lock; start() waits again under it, which is at once unless a close began between."""
+    old = _procs.get(side)
+    c = _chromes.get(side)
+    if old is None or old.poll() is not None or (c and c.alive and c.proc is old):
+        return
+    try:
+        old.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        old.kill()
+        old.wait(timeout=5)
 
 
 class Gone(RuntimeError):
@@ -155,7 +232,8 @@ class Chrome:
         self.used = clock.now()
 
     def start(self):
-        display = _ensure_display()
+        _old_chrome_gone(self.side)
+        display = _ensure_display(display_of(self.side))
         profile = _profile(f"side-{self.side}")
         to_chrome_r, to_chrome_w = os.pipe()
         from_chrome_r, from_chrome_w = os.pipe()
@@ -177,6 +255,7 @@ class Chrome:
         self.proc = subprocess.Popen(["/bin/bash", "-c", seat, "chrome"] + args, env=env,
                                      pass_fds=(r, w), stdin=subprocess.DEVNULL,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _procs[self.side] = self.proc
         os.close(r)
         os.close(w)
         self.wfd = to_chrome_w
@@ -253,7 +332,8 @@ class Chrome:
             agent = self.owners.pop(tid, None)
             b = self.agents.get(agent)
             if b:
-                b.sessions.pop(tid, None)
+                sid = b.sessions.pop(tid, None)
+                b.secret_fields.pop(sid, None)
                 if tid == b.active:
                     b.active = next(iter(b.sessions), None)
 
@@ -320,6 +400,7 @@ class Browser:
         self.chrome = chrome
         self.lock = threading.RLock()
         self.sessions = {}      # targetId -> sessionId, for the pages it has open
+        self.secret_fields = {}  # sessionId -> backend node ids used by the vault
         self.active = None      # the targetId the agent is working in
         self.refs = {}          # ref -> backendDOMNodeId, valid until the page changes
         self.ref_page = None
@@ -331,6 +412,7 @@ class Browser:
         self.event_sinks = set()  # the live view, told when a login can be saved
         self.offer = None         # a login the owner just typed, waiting for Save or Not now
         self.typed_user = {}      # site -> (user name, when): the first page of a two step login
+        self.page_origin = {}     # sessionId -> the origin Chrome says its top page is on
         self.capture_script = None
         self.alive = False
         self.fitted = False
@@ -363,18 +445,28 @@ class Browser:
                 try:
                     sink(params.get("data"), params.get("metadata") or {})
                 except Exception:
-                    self.frame_sinks.discard(sink)
+                    log.exception("browsers: a viewer could not take a frame")
             return
         if method == "Runtime.bindingCalled" and params.get("name") == CAPTURE_BINDING:
             # Only his own hands count. A form the agent fills is never offered, so a page cannot
             # get something saved by talking an agent into typing it.
             if self.control:
                 try:
-                    _captured(self, json.loads(params.get("payload") or "{}"))
+                    got = json.loads(params.get("payload") or "{}")
+                    # The site is Chrome's record of the tab, never the page's own word: any
+                    # script can call the binding with {origin: "https://accounts.google.com"},
+                    # and a Save would then replace his real Google login with whatever it sent.
+                    got["origin"] = self.page_origin.get(sid) or ""
+                    _captured(self, got)
                 except Exception:
                     log.exception("browsers: a login capture on %s's browser went wrong", self.agent)
             return
         if method == "Page.frameNavigated" and not (params.get("frame") or {}).get("parentId"):
+            self.secret_fields.pop(sid, None)
+            frame = params.get("frame") or {}
+            parts = urllib.parse.urlsplit(frame.get("url") or "")
+            self.page_origin[sid] = (f"{parts.scheme}://{parts.netloc}"
+                                     if parts.scheme in ("http", "https") and parts.netloc else "")
             # The page changed under the refs, so they all go.
             if self.sessions.get(self.active) == sid:
                 self.refs, self.ref_page = {}, None
@@ -390,6 +482,16 @@ class Browser:
             self.chrome.owners[target_id] = self.agent
             for m in ("Page.enable", "DOM.enable", "Accessibility.enable", "Runtime.enable"):
                 self.send(m, session=sid)
+            # A window attached after it loaded, like a sign-in popup, sends no navigation event
+            # before its login steps. Its site is read now from Chrome's own record of it.
+            try:
+                url = (self.send("Target.getTargetInfo", {"targetId": target_id}).get("targetInfo")
+                       or {}).get("url") or ""
+                parts = urllib.parse.urlsplit(url)
+                if parts.scheme in ("http", "https") and parts.netloc:
+                    self.page_origin.setdefault(sid, f"{parts.scheme}://{parts.netloc}")
+            except Exception:
+                pass
             # Password fields are blurred in every screenshot and in the live view.
             self.send("Page.addScriptToEvaluateOnNewDocument", {"source": BLUR}, session=sid)
             self.send("Runtime.evaluate", {"expression": BLUR}, session=sid)
@@ -445,12 +547,25 @@ class Browser:
             time.sleep(0.1)
         return False
 
+    def protect_field(self, object_id):
+        sid = self.sessions.get(self.active)
+        node = self.send("DOM.describeNode", {"objectId": object_id}, session=sid)["node"]
+        self.secret_fields.setdefault(sid, set()).add(node["backendNodeId"])
+        self.send("Runtime.callFunctionOn", {
+            "objectId": object_id,
+            "functionDeclaration": "function () {"
+                                   "  this.setAttribute('data-ergo-secret', '1');"
+                                   "  this.style.setProperty('-webkit-text-security', 'disc', 'important');"
+                                   "}",
+        }, session=sid)
+
     def snapshot(self, limit=250):
         """The page as a list of things to act on, each with a ref, plus where it is and its title."""
         nodes = self.page("Accessibility.getFullAXTree").get("nodes") or []
         info = self.page("Runtime.evaluate", {"expression": "[location.href, document.title]",
                                                "returnByValue": True})["result"].get("value") or ["", ""]
         refs, lines = {}, []
+        protected = self.secret_fields.get(self.sessions.get(self.active), ())
         for node in nodes:
             if node.get("ignored"):
                 continue
@@ -467,7 +582,7 @@ class Browser:
             ref = f"e{len(refs) + 1}"
             refs[ref] = backend
             value = (node.get("value") or {}).get("value")
-            if props.get("protected") or "password" in name.lower():
+            if backend in protected or props.get("protected") or "password" in name.lower():
                 value = "(hidden)" if value else value
             bits = [ref, role, json.dumps(name[:80])]
             if value not in (None, ""):
@@ -528,6 +643,33 @@ class Browser:
         time.sleep(0.4)
         loaded = self.wait_load(since, timeout=CLICK_LOAD_WAIT) if action == "click" else False
         return {"done": action, "ref": ref, "page_changed": bool(loaded) or self.ref_page is None}
+
+    # The file box a ref leads to: the ref itself, one inside it, the label's own, or the page's
+    # only one. Sites hide the real <input type=file> behind an "Upload" button, so the agent
+    # usually holds the button's ref, not the input's.
+    FILE_INPUT_JS = ("function(){const f=e=>e&&e.tagName==='INPUT'&&e.type==='file';"
+                     "if(f(this))return this;const inner=this.querySelector&&this.querySelector('input[type=file]');"
+                     "if(inner)return inner;const lab=this.closest&&this.closest('label');"
+                     "if(lab&&f(lab.control))return lab.control;"
+                     "const all=document.querySelectorAll('input[type=file]');"
+                     "if(all.length===1)return all[0];"
+                     "throw new Error(all.length?'several file boxes on the page; give the ref of the one you mean':'no file box on the page')}")
+
+    def upload(self, ref, path):
+        """Put a file in the file box this ref leads to, as if it was picked in the file dialog."""
+        backend = self.refs.get(ref)
+        if backend is None:
+            raise RuntimeError(f"{ref} is not on the page any more. Take a new snapshot.")
+        obj = self.page("DOM.resolveNode", {"backendNodeId": backend})["object"]["objectId"]
+        got = self.page("Runtime.callFunctionOn", {"objectId": obj, "functionDeclaration": self.FILE_INPUT_JS})
+        if got.get("exceptionDetails"):
+            raise RuntimeError(((got["exceptionDetails"].get("exception") or {}).get("description")
+                                or "no file box found").split("\n")[0].replace("Error: ", ""))
+        node = self.page("DOM.describeNode", {"objectId": got["result"]["objectId"]})["node"]
+        self.page("DOM.setFileInputFiles", {"files": [path], "backendNodeId": node["backendNodeId"]})
+        time.sleep(0.4)
+        return {"done": "upload", "ref": ref, "file": os.path.basename(path),
+                "note": "Take a snapshot to check the site took it."}
 
     KEYS = {"enter": ("Enter", 13), "tab": ("Tab", 9), "escape": ("Escape", 27),
             "backspace": ("Backspace", 8), "arrowdown": ("ArrowDown", 40), "arrowup": ("ArrowUp", 38),
@@ -592,27 +734,36 @@ BLUR = ("(()=>{const s=document.createElement('style');s.textContent="
 
 # -- the fleet of browsers -----------------------------------------------------------------
 
-def get(agent_id, start=True):
+def get(agent_id, start=True, *, expected_side=None):
     """The agent's browser: its window in its side's Chrome, opened if it has none."""
+    if start:
+        _old_chrome_gone(expected_side or _side(agent_id))
     with _lock:
         b = _browsers.get(agent_id)
+        side = _side(agent_id)
+        if expected_side is not None and side != expected_side:
+            raise PermissionError("the agent moved to the other side")
         if b and b.alive and b.chrome and b.chrome.alive:
-            return b
+            if b.chrome.side == side:
+                if b.active not in b.sessions:
+                    # Its last window or tab closed. Every step would go to no page and fail, so it
+                    # gets a fresh window. A live view he is watching moves to it, as on a
+                    # window its page opens.
+                    tid = b.open_window()
+                    if b.watchers:
+                        b.follow(tid)
+                return b
+            # The agent moved house while its windows were open (the daemon moves a folder while
+            # its agent sleeps). Its windows in the old side's Chrome, with that side's sign-ins,
+            # are closed, and it starts again on its own side.
+            log.info("browsers: %s moved from the %s side; its windows there close",
+                     agent_id, b.chrome.side)
+            b.close()
+            _browsers.pop(agent_id, None)
         if not start:
             return None
-        side = _side(agent_id)
         c = _chromes.get(side)
         if not c or not c.alive:
-            # The last Chrome of this profile must be gone first. Started while the old one was
-            # still shutting down, a new Chrome finds the profile locked, hands over to the old one
-            # and exits: four starts in ten seconds on 7 October.
-            old = c.proc if c else None
-            if old is not None and old.poll() is None:
-                try:
-                    old.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    old.kill()
-                    old.wait(timeout=5)
             c = Chrome(side)
             _chromes[side] = c
             c.start()
@@ -670,7 +821,7 @@ def _reap():
                 if b.watchers or b.control:
                     b.used = now
                     continue
-                if now - b.used > IDLE_SECONDS:
+                if not KEEP_OPEN and now - b.used > IDLE_SECONDS:
                     log.info("browsers: %s idle %d s, closing its windows", aid, now - b.used)
                     _browsers.pop(aid, None)
                     threading.Thread(target=b.close, daemon=True).start()
@@ -678,12 +829,43 @@ def _reap():
             for side, c in list(_chromes.items()):
                 if any(x.chrome is c and x.alive for x in _browsers.values()):
                     c.used = now
-                elif now - c.used > IDLE_SECONDS:
+                elif not KEEP_OPEN and now - c.used > IDLE_SECONDS:
                     _chromes.pop(side, None)
                     threading.Thread(target=c.close, daemon=True).start()
 
 
+# An upload sends a file to a website, so only the agent's own files go: nothing from another
+# agent's folder, the other side's house or the laptop's secrets ("Let
+# Scout upload resume on browser").
+UPLOAD_MAX = 25 * 1024 * 1024
+
+
+def upload_path(agent_id, path):
+    """The real path of a file the agent may upload, or an error that says why not."""
+    from . import registry
+    rec = registry.get(agent_id) or {}
+    home = os.path.realpath(rec.get("cwd") or "")
+    raw = str(path or "").strip()
+    if not raw:
+        raise ValueError("upload needs the file's path in text")
+    full = os.path.realpath(raw if os.path.isabs(raw) else os.path.join(home, raw))
+    if not rec.get("cwd") or os.path.commonpath([full, home]) != home:
+        raise PermissionError(f"only files inside your own folder ({home}) can be uploaded")
+    if not os.path.isfile(full):
+        raise FileNotFoundError(f"there is no file at {full}")
+    if os.path.getsize(full) > UPLOAD_MAX:
+        raise ValueError("that file is over 25 MB")
+    return full
+
+
 # -- one entry for every action, as the tools call it ----------------------------------------
+
+def steps(agent_id):
+    """The agent's own lock for its browser. vault.login holds it while it types, so no step of the
+    agent's can switch the tab or move the page and send the rest of a password to another site."""
+    with _lock:
+        return _steps.setdefault(agent_id, threading.Lock())
+
 
 def run(agent_id, action, args):
     """Carry out one browser action for an agent. Returns a plain result; a screenshot comes back as
@@ -692,17 +874,45 @@ def run(agent_id, action, args):
     if action == "close":
         close(agent_id)
         return {"closed": True}
+    lock = steps(agent_id)
+    if not lock.acquire(timeout=STEP_WAIT):
+        raise RuntimeError("a login is being typed in your browser, try again in a moment")
+    try:
+        return _run(agent_id, action, args)
+    finally:
+        lock.release()
+
+
+def _open_url(agent_id, value):
+    url = str(value or "").strip()
+    if not url:
+        raise ValueError("open needs a url")
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", url):
+        return "https://" + url
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme == "javascript":
+        raise ValueError("open needs a page address")
+    if parts.scheme == "file":
+        from . import registry
+        rec = registry.get(agent_id) or {}
+        folder = rec.get("cwd")
+        path = Path(urllib.parse.unquote(parts.path)).resolve()
+        if (parts.netloc.lower() not in ("", "localhost") or not folder
+                or not path.is_relative_to(Path(folder).resolve())):
+            raise PermissionError("you can only open local files from your own folder")
+        safe = urllib.parse.urlsplit(path.as_uri())
+        return safe._replace(query=parts.query, fragment=parts.fragment).geturl()
+    return url
+
+
+def _run(agent_id, action, args):
     b = get(agent_id)
     if b.control:
         raise RuntimeError("The owner has control of your browser right now. Wait for him to hand it back.")
     b.used = clock.now()
     try:
         if action == "open":
-            url = str(args.get("url") or "").strip()
-            if not url:
-                raise ValueError("open needs a url")
-            if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", url):
-                url = "https://" + url
+            url = _open_url(agent_id, args.get("url"))
             if args.get("new_tab"):
                 if len(b.mine()) >= MAX_TABS:
                     raise RuntimeError(f"You have {MAX_TABS} tabs open. Close one or reuse it.")
@@ -715,6 +925,8 @@ def run(agent_id, action, args):
             return b.snapshot()
         if action == "snapshot":
             return b.snapshot()
+        if action == "act" and args.get("action") == "upload":
+            return b.upload(str(args.get("ref") or ""), upload_path(agent_id, args.get("text")))
         if action == "act":
             return b.act(str(args.get("ref") or ""), args.get("action") or "click", args.get("text"))
         if action == "click_xy":
@@ -763,23 +975,22 @@ def run(agent_id, action, args):
 
 # -- the live view and takeover -----------------------------------------------------------
 
-def watch(agent_id, sink):
+def watch(agent_id, sink, *, expected_side=None):
     """Stream the agent's page to `sink(data_b64, metadata)` until unwatch. Starts the browser if it is
     closed, so opening the view is enough to look at it. While anybody watches, it never idles shut."""
-    b = get(agent_id)
+    b = get(agent_id, expected_side=expected_side)
     with b.lock:
-        b.watchers += 1
+        b.used = clock.now()
+        if not b.watchers:
+            # A background tab sends no frames. A failed start leaves no registered viewer.
+            try:
+                b.page("Page.bringToFront")
+            except Exception:
+                pass
+            b.page("Page.startScreencast", {"format": "jpeg", "quality": 55, "maxWidth": 1000,
+                                            "maxHeight": 1000, "everyNthFrame": 1})
         b.frame_sinks.add(sink)
-        first = b.watchers == 1
-    if first:
-        # The streamed tab must be the one Chrome shows: a tab behind another draws nothing, and
-        # a screencast of it sends no frames at all.
-        try:
-            b.page("Page.bringToFront")
-        except Exception:
-            pass
-        b.page("Page.startScreencast", {"format": "jpeg", "quality": 55, "maxWidth": 1000,
-                                        "maxHeight": 1000, "everyNthFrame": 1})
+        b.watchers = len(b.frame_sinks)
     # Every viewer gets a picture now. A screencast sends a frame only when the page changes,
     # so a still page left a new viewer on "Opening the browser" for as long as it stayed still.
     try:
@@ -789,10 +1000,10 @@ def watch(agent_id, sink):
     return b
 
 
-def fit(agent_id, width, height, mobile=True):
+def fit(agent_id, width, height, mobile=True, *, browser=None):
     """The page takes the viewer's size, the way OpenClaw fits its panel: on a phone the site lays
     itself out for a phone, readable without zooming. Undone when the last viewer leaves."""
-    b = _browsers.get(agent_id)
+    b = browser or _browsers.get(agent_id)
     if not b or not b.alive:
         return
     w = max(320, min(int(width or 0), 1600))
@@ -815,32 +1026,32 @@ def unfit(b):
         b.refs, b.ref_page = {}, None
 
 
-def unwatch(agent_id, sink):
-    b = _browsers.get(agent_id)
-    if not b:
-        return
+def unwatch(b, sink):
     with b.lock:
-        b.frame_sinks.discard(sink)
-        b.watchers = max(0, b.watchers - 1)
-        last = b.watchers == 0
-        if last:
-            b.control = False
-    b.used = clock.now()
-    if last and b.alive:
-        try:
-            b.send_nowait("Page.stopScreencast", session=b.sessions.get(b.active))
-        except Exception:
-            pass
-        # Back to the desktop size the agent works at.
-        unfit(b)
+        if sink not in b.frame_sinks:
+            return
+        b.frame_sinks.remove(sink)
+        b.watchers = len(b.frame_sinks)
+        b.used = clock.now()
+        if b.watchers:
+            return
+        b.control = False
+        if b.alive:
+            try:
+                b.send_nowait("Page.stopScreencast", session=b.sessions.get(b.active))
+            except Exception:
+                pass
+            unfit(b)
 
 
-def control(agent_id, on):
+def control(agent_id, on, *, browser=None):
     """The owner takes the page, or hands it back. While he has it, the agent's actions wait, and a
     login he types can be saved to the vault."""
-    b = _browsers.get(agent_id)
+    b = browser or _browsers.get(agent_id)
     if not b or not b.alive:
         raise RuntimeError("that browser is not open")
+    if b.chrome and b.chrome.side != _side(agent_id):
+        raise RuntimeError("that agent moved to the other side; its browser here is closed")
     b.control = bool(on)
     _listen(b, b.control)
     b.used = clock.now()
@@ -848,9 +1059,9 @@ def control(agent_id, on):
     return {"control": b.control}
 
 
-def human(agent_id, msg):
+def human(agent_id, msg, *, browser=None):
     """One input from the live view, in page pixels: a tap, typed text, a key, a scroll."""
-    b = _browsers.get(agent_id)
+    b = browser or _browsers.get(agent_id)
     if not b or not b.alive or not b.control:
         return
     b.used = clock.now()
@@ -963,13 +1174,17 @@ def _forget(b, offer):
         b.offer = None
 
 
-def answer_offer(agent_id, yes):
+def answer_offer(agent_id, yes, *, browser=None):
     """Save or drop the login he just typed. Answers what happened, never the password."""
     from . import registry, vault
-    b = _browsers.get(agent_id)
+    b = browser or _browsers.get(agent_id)
     offer = b.offer if b else None
     if b:
         b.offer = None
+    # A login typed in one side's Chrome is never saved to the other side's vault, even if the
+    # agent moved house while he had the page.
+    if offer and b.chrome and b.chrome.side != _side(agent_id):
+        return {"saved": False, "why": "the agent moved to the other side"}
     if not offer or not yes:
         return {"saved": False}
     if clock.now() - offer["at"] > OFFER_SECONDS:

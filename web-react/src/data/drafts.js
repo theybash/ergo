@@ -8,9 +8,10 @@
    Every read and write is wrapped. A private window, a full disk or blocked storage loses the draft
    and nothing else. */
 
+import { draftFiles } from './draftFilesStore.js'
+
 const TEXT = 'cc.draft.'
-const DB = 'cc-drafts'
-const STORE = 'files'
+const DICTATED = 'cc.dictated.'
 
 export function loadText(agent) {
   try { return window.localStorage.getItem(TEXT + agent) || '' } catch { return '' }
@@ -18,45 +19,102 @@ export function loadText(agent) {
 
 export function saveText(agent, text) {
   try {
-    if (text) { window.localStorage.setItem(TEXT + agent, text) } else { window.localStorage.removeItem(TEXT + agent) }
+    if (text) { window.localStorage.setItem(TEXT + agent, text) } else {
+      window.localStorage.removeItem(TEXT + agent)
+      window.localStorage.removeItem(DICTATED + agent)
+    }
   } catch { /* storage is off */ }
 }
 
-let opening = null
-
-function db() {
-  if (!opening) {
-    opening = new Promise(function (resolve, reject) {
-      try {
-        const req = window.indexedDB.open(DB, 1)
-        req.onupgradeneeded = function () { req.result.createObjectStore(STORE) }
-        req.onsuccess = function () { resolve(req.result) }
-        req.onerror = function () { reject(req.error) }
-      } catch (e) { reject(e) }
-    })
-    opening.catch(function () { opening = null })
-  }
-  return opening
+export function loadDictated(agent) {
+  try { return window.localStorage.getItem(DICTATED + agent) === '1' } catch { return false }
 }
 
-/* The held files for this agent, as File objects again, or none. */
+export function saveDictated(agent, dictated) {
+  try {
+    if (dictated) { window.localStorage.setItem(DICTATED + agent, '1') }
+    else { window.localStorage.removeItem(DICTATED + agent) }
+  } catch { /* storage is off */ }
+}
+
+const FALLBACK_BYTES = 16 * 1024 * 1024
+let worker
+let workerFailed = false
+let requestId = 0
+const pending = new Map()
+
+function stopWorker() {
+  workerFailed = true
+  worker?.terminate()
+  worker = null
+  for (const request of pending.values()) { request.reject(new Error('Draft worker stopped')) }
+  pending.clear()
+}
+
+function workerRequest(data) {
+  if (workerFailed) { return null }
+  try {
+    if (!worker) {
+      worker = new Worker(new URL('./draftFilesWorker.js', import.meta.url), { type: 'module' })
+      worker.onerror = function (event) { event.preventDefault(); stopWorker() }
+      worker.onmessageerror = stopWorker
+      worker.onmessage = function ({ data: reply }) {
+        const request = pending.get(reply.id)
+        if (!request) { return }
+        pending.delete(reply.id)
+        if (reply.failed) { request.reject(new Error('Draft files are unavailable')) }
+        else { request.resolve(reply.result) }
+      }
+    }
+  } catch {
+    stopWorker()
+    return null
+  }
+  const id = ++requestId
+  return new Promise(function (resolve, reject) {
+    pending.set(id, { resolve, reject })
+    try { worker.postMessage({ id, ...data }) } catch (error) { pending.delete(id); reject(error) }
+  })
+}
+
+function work({ agent, rows }) {
+  const request = workerRequest({ agent, rows })
+  if (request) {
+    return request.catch(function (error) {
+      if (!workerFailed) { throw error }
+      return fallback({ agent, rows })
+    })
+  }
+  return fallback({ agent, rows })
+}
+
+function fallback({ agent, rows }) {
+  // Older browsers can keep small attachments without risking the large-file copy on this thread.
+  if (rows) {
+    let left = FALLBACK_BYTES
+    rows = rows.filter(function (row) {
+      if (row.blob.size > left) { return false }
+      left -= row.blob.size
+      return true
+    })
+  }
+  return draftFiles({ agent, rows })
+}
+
 export async function loadFiles(agent) {
   try {
-    const d = await db()
-    const rows = await new Promise(function (resolve, reject) {
-      const req = d.transaction(STORE, 'readonly').objectStore(STORE).get(agent)
-      req.onsuccess = function () { resolve(req.result || []) }
-      req.onerror = function () { reject(req.error) }
+    const rows = await work({ agent })
+    return rows.map(function (row) {
+      return new File([row.blob], row.name, { type: row.type, lastModified: row.lastModified })
     })
-    return rows.map(function (r) { return new File([r.blob], r.name, { type: r.type }) })
   } catch { return [] }
 }
 
 export async function saveFiles(agent, files) {
   try {
-    const d = await db()
-    const rows = (files || []).map(function (f) { return { name: f.name, type: f.type, blob: f } })
-    const store = d.transaction(STORE, 'readwrite').objectStore(STORE)
-    if (rows.length) { store.put(rows, agent) } else { store.delete(agent) }
+    const rows = files.map(function (file) {
+      return { name: file.name, type: file.type, lastModified: file.lastModified, blob: file }
+    })
+    await work({ agent, rows })
   } catch { /* storage is off */ }
 }

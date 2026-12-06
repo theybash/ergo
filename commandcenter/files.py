@@ -23,18 +23,22 @@ internet, so the outbox is not a new way for a compromised agent to leak your fi
 convenience for you. The inbox is the one that adds real risk, and the note there says why.
 """
 
+import errno
 import os
 import pathlib
 import re
 import shutil
+import stat
 import time
+from contextlib import contextmanager
 
 from . import config
 
 # Big enough for a long recording, a database dump, or a design file. Small enough that a mistake
 # from a phone cannot fill the disk. Written in chunks either way, so the number costs nothing in
 # memory: it is a ceiling on the file, not on what the console holds while receiving it.
-MAX_UPLOAD = 128 * 1024 * 1024
+# Raised from 128MB to 500MB on 16 November 2026 (the owner: "up the size of file sharing to 500 MB").
+MAX_UPLOAD = 500 * 1024 * 1024
 
 # Read and write in chunks. A whole file read into memory at once costs its full size per upload,
 # and several at once on a laptop with 15GB is a real thing to avoid. This is why the limit above
@@ -48,6 +52,8 @@ SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
 def box(rec, which):
     """Where one agent's files live. Inside its workspace, so it needs no permission to touch them."""
+    if which not in ("inbox", "outbox"):
+        raise ValueError("file box must be inbox or outbox")
     return pathlib.Path(rec["cwd"]) / ".platform" / which / rec["id"]
 
 
@@ -57,6 +63,35 @@ def outbox(rec):
 
 def inbox(rec):
     return box(rec, "inbox")
+
+
+@contextmanager
+def _open_directory(root, parts, *, create=False):
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    fd = os.open(root, flags)
+    try:
+        for part in parts:
+            if create:
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            child = os.open(part, flags | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _open_box(rec, which, *, create=False):
+    root = pathlib.Path(rec["cwd"])
+    return _open_directory(root, box(rec, which).relative_to(root).parts, create=create)
+
+
+def _visible_name(name):
+    return (isinstance(name, str) and bool(name) and not name.startswith(".")
+            and "/" not in name and "\x00" not in name)
 
 
 def tidy_name(name):
@@ -78,20 +113,20 @@ def listing(rec, which="outbox"):
     Directories are skipped rather than walked. A file the operator can download should be one
     the agent chose to put there, and a tree invites the console to serve things nobody offered.
     """
-    where = box(rec, which)
     out = []
     try:
-        entries = list(where.iterdir())
-    except (OSError, FileNotFoundError):
+        with _open_box(rec, which) as fd, os.scandir(fd) as entries:
+            for entry in entries:
+                if not _visible_name(entry.name):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    out.append({"name": entry.name, "bytes": st.st_size, "modified": st.st_mtime})
+    except OSError:
         return out
-    for path in entries:
-        try:
-            if not path.is_file() or path.name.startswith("."):
-                continue
-            st = path.stat()
-        except OSError:
-            continue
-        out.append({"name": path.name, "bytes": st.st_size, "modified": st.st_mtime})
     out.sort(key=lambda f: -f["modified"])
     return out
 
@@ -110,6 +145,42 @@ def resolve(rec, name, which="outbox"):
     return None
 
 
+@contextmanager
+def _open_regular(directory, name):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise FileNotFoundError(name) from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise FileNotFoundError(name)
+        with open(fd, "rb", closefd=False) as source:
+            yield source
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def open_download(rec, name, which="outbox"):
+    """Open a regular file inside the box without following links."""
+    if not _visible_name(name):
+        raise FileNotFoundError(name)
+    with _open_box(rec, which) as directory, _open_regular(directory, name) as source:
+        yield source
+
+
+@contextmanager
+def open_workspace_file(root, relative):
+    """Open a file after its path has been checked against the workspace."""
+    if not relative.name or relative.is_absolute() or ".." in relative.parts:
+        raise FileNotFoundError(relative)
+    with (_open_directory(root, relative.parent.parts) as directory,
+          _open_regular(directory, relative.name) as source):
+        yield source
+
+
 def receive(rec, name, stream, length):
     """Write an incoming file to the agent's inbox. Returns its path and size.
 
@@ -117,43 +188,46 @@ def receive(rec, name, stream, length):
     than left as a truncated half. A partial file is worse than no file: an agent would read it
     and answer confidently about the first half of a document.
     """
-    if length is not None and length > MAX_UPLOAD:
-        raise ValueError(f"too big: {length} bytes, the limit is {MAX_UPLOAD // 1024 // 1024}MB")
+    if length is not None and not 0 <= length <= MAX_UPLOAD:
+        raise ValueError(f"upload length must be between 0 and {MAX_UPLOAD // 1024 // 1024}MB")
 
-    where = inbox(rec)
-    where.mkdir(parents=True, exist_ok=True)
-    target = where / tidy_name(name)
+    base = tidy_name(name)
+    filename = base
+    stem, dot, ext = base.partition(".")
+    with _open_box(rec, "inbox", create=True) as directory:
+        def open_new(path, flags):
+            return os.open(path, flags, dir_fd=directory)
 
-    # Never overwrite. A second screenshot called image.png should not silently replace the first,
-    # because the agent may not have read it yet.
-    if target.exists():
-        stem, dot, ext = target.name.partition(".")
         n = 2
-        while target.exists():
-            target = where / f"{stem}-{n}{dot}{ext}"
-            n += 1
+        while True:
+            try:
+                target = open(filename, "xb", opener=open_new)
+                break
+            except FileExistsError:
+                filename = f"{stem}-{n}{dot}{ext}"
+                n += 1
 
-    written = 0
-    try:
-        with open(target, "wb") as fh:
-            remaining = length
-            while True:
-                want = CHUNK if remaining is None else min(CHUNK, remaining)
-                if want <= 0:
-                    break
-                chunk = stream.read(want)
-                if not chunk:
-                    break
-                written += len(chunk)
-                if written > MAX_UPLOAD:
-                    raise ValueError(f"over the {MAX_UPLOAD // 1024 // 1024}MB limit")
-                fh.write(chunk)
-                if remaining is not None:
-                    remaining -= len(chunk)
-    except Exception:
-        target.unlink(missing_ok=True)
-        raise
-    return target, written
+        written = 0
+        try:
+            with target:
+                while length is None or written < length:
+                    want = CHUNK if length is None else min(CHUNK, length - written)
+                    chunk = stream.read(want)
+                    if not chunk:
+                        if length is not None:
+                            raise ValueError("incomplete upload")
+                        break
+                    written += len(chunk)
+                    if written > MAX_UPLOAD:
+                        raise ValueError(f"over the {MAX_UPLOAD // 1024 // 1024}MB limit")
+                    target.write(chunk)
+        except Exception:
+            try:
+                os.unlink(filename, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+            raise
+    return inbox(rec) / filename, written
 
 
 def offer(rec, path, name=None):
@@ -166,11 +240,17 @@ def offer(rec, path, name=None):
 
 
 def remove(rec, name, which="outbox"):
-    path = resolve(rec, name, which)
-    if path is None:
+    if not _visible_name(name):
         return False
-    path.unlink(missing_ok=True)
-    return True
+    try:
+        with _open_box(rec, which) as directory:
+            st = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            os.unlink(name, dir_fd=directory)
+            return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
 
 
 def counts(rec):
@@ -214,7 +294,7 @@ THUMB_QUALITY = 60
 PICTURE = (".jpg", ".jpeg", ".png", ".gif", ".webp")
 
 
-def thumbnail(path):
+def thumbnail(path, source):
     """A small JPEG of the picture at `path`, as bytes, or None when it is not a picture or cannot
     be read. Never raises."""
     import hashlib
@@ -223,7 +303,7 @@ def thumbnail(path):
     if path.suffix.lower() not in PICTURE:
         return None
     try:
-        st = path.stat()
+        st = os.fstat(source.fileno())
         key = hashlib.sha1(f"{path}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:20]
         folder = config.VAR / "thumbs"
         folder.mkdir(parents=True, exist_ok=True)
@@ -231,7 +311,7 @@ def thumbnail(path):
         if held.exists():
             return held.read_bytes()
         from PIL import Image
-        with Image.open(path) as img:
+        with Image.open(source) as img:
             img.thumbnail((THUMB_EDGE, THUMB_EDGE * 3))
             out = io.BytesIO()
             img.convert("RGB").save(out, "JPEG", quality=THUMB_QUALITY, optimize=True)
@@ -242,3 +322,5 @@ def thumbnail(path):
         return data
     except Exception:
         return None
+    finally:
+        source.seek(0)

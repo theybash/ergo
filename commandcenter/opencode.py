@@ -157,8 +157,7 @@ def _permissions(rec):
         *[_rule(name) for name in (
             "platform_list_agents", "platform_list_jobs", "platform_task_list",
             "platform_read_agent", "platform_agents_health",
-            "platform_browser_snapshot", "platform_browser_screenshot",
-            "platform_browser_logins")],
+            "platform_browser_snapshot", "platform_browser_screenshot", "platform_browser_logins")],
         _rule("read", "*.env", "deny"),
         _rule("read", "*.env.*", "deny"),
         _rule("read", "*.env.example", "allow"),

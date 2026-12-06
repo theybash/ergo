@@ -1,5 +1,5 @@
 /* The bottom tab bar. The CSS fixes it to the bottom edge under 720px and hides it above.
-   Five tabs in thumb reach: Fleet, Chat, Feed, Insights and More, which opens Memory and Config.
+   Five tabs in thumb reach: Fleet, Chat, Feed, Tasks and More, which opens Memory and Config.
    A count on Fleet when an agent wants you, on Feed for posts since he last looked, and on
    Insights when an agent offers a task. Each count is a small red numeral and nothing around it.
 
@@ -54,10 +54,10 @@ const TABS = [
   },
   {
     id: 'insights',
-    label: 'Insights',
+    label: 'Tasks',
     icon: (
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <path d="M4 19V5M4 16l5-5 4 3 7-7"></path>
+        <path d="M4 6l2 2 3-3M4 13l2 2 3-3M12 7h8M12 14h8M12 20h8M4 20h3"></path>
       </svg>
     ),
   },
@@ -74,8 +74,7 @@ const TABS = [
   },
 ]
 
-/* Behind More: the two that gave their places to Feed (from user feedback: "put memory
-   and config in three dots menu"). */
+/* Behind More: the two that gave their places to Feed. */
 const MORE = [
   {
     id: 'memory',

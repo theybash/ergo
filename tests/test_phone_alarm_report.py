@@ -1,6 +1,6 @@
 """An alarm that will not ring is said out loud: by a call to the owner, and to the agent that set it."""
 
-import time
+from unittest.mock import Mock, patch
 
 from commandcenter import clock, phone
 from tests.harness import Case
@@ -22,17 +22,26 @@ class AlarmReport(Case):
         self.addCleanup(setattr, inbox, "add", real_add)
         self.addCleanup(setattr, broker, "send", real_tell)
         self.agent("globex")
+        self.work = Mock(spec=["Thread", "Timer"])
+        self.enterContext(patch.object(phone, "threading", self.work))
 
-    def wait_for(self, what):
-        for _ in range(50):
-            if what():
-                return
-            time.sleep(0.02)
+    def run_alarm_check(self, command_id):
+        self.work.Timer.assert_called_once()
+        self.work.Timer.return_value.start.assert_called_once_with()
+        timer = self.work.Timer.call_args
+        delay, check = timer.args
+        self.assertEqual(timer.kwargs["args"], (command_id,))
+        clock.advance(delay)
+        check(*timer.kwargs["args"])
+        return delay
 
     def test_a_refused_alarm_is_reported_once_to_owner_and_the_agent(self):
         got = phone.alarm(15, 59, "Book the meeting room", by="globex")
         phone.done(got["id"], {"ok": False, "error": "The time 15:59 has already passed"})
-        self.wait_for(lambda: self.said and self.told)
+        self.work.Thread.assert_called_once()
+        self.work.Thread.return_value.start.assert_called_once_with()
+        report = self.work.Thread.call_args.kwargs
+        report["target"](*report["args"])
         self.assertEqual(len(self.said), 1)
         self.assertIn("15:59 alarm (Book the meeting room) will not ring", self.said[0])
         self.assertEqual(self.calls[0], ("globex", "urgent"), "a call, in the name of the agent that set it")
@@ -42,24 +51,21 @@ class AlarmReport(Case):
         self.assertEqual(len(self.said), 1, "said once")
 
     def test_an_alarm_still_waiting_near_its_time_is_reported(self):
+        due = phone._due(7, 30, clock.now())
         got = phone.alarm(7, 30, "Gym", by="globex")
-        clock.advance(phone._due(7, 30, clock.now()) - clock.now() - 10)
-        phone._check(got["id"])
-        self.wait_for(lambda: self.said)
+        self.run_alarm_check(got["id"])
+        self.assertEqual(due - clock.now(), phone.CHECK_BEFORE)
         self.assertIn("has not reached your phone", self.said[0])
 
     def test_a_taken_alarm_is_not_reported(self):
         got = phone.alarm(7, 30, "Gym", by="globex")
         phone.done(got["id"], {"ok": True})
-        phone._check(got["id"])
-        time.sleep(0.1)
+        self.run_alarm_check(got["id"])
         self.assertEqual(self.said, [])
 
     def test_an_alarm_queued_while_ergo_is_not_connected_is_reported_early(self):
         phone.on_listening(lambda: False)
-        phone.DEAF_CHECK, real = 0.05, phone.DEAF_CHECK
-        self.addCleanup(setattr, phone, "DEAF_CHECK", real)
         got = phone.alarm(23, 59, "Gym", by="globex")
         self.assertIn("not connected", got["said"])
-        self.wait_for(lambda: self.said)
+        self.assertEqual(self.run_alarm_check(got["id"]), phone.DEAF_CHECK)
         self.assertIn("Ergo on your phone is not connected", self.said[0])
