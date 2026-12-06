@@ -25,17 +25,17 @@ die() { printf 'ergo install: %s\n' "$*" >&2; exit 1; }
 
 [ "$(uname -s)" = "Linux" ] || die "Linux only for now."
 
-# Python 3.12 or later, and three packages.
+# Python 3.12 or later and the daemon dependencies.
 command -v python3 >/dev/null || die "python3 is missing. Install Python 3.12 or later."
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' \
     || die "Python 3.12 or later is needed; this is $(python3 -V)."
-if ! python3 -c 'import psutil, ptyprocess, PIL' 2>/dev/null; then
+if ! python3 -c 'import psutil, ptyprocess, PIL, cryptography' 2>/dev/null; then
     say "Python packages missing. Trying pip --user."
     if python3 -m pip --version >/dev/null 2>&1; then
         python3 -m pip install --user -r "$here/requirements.txt" \
-            || die "pip failed. On Ubuntu or Debian: sudo apt install python3-psutil python3-ptyprocess python3-pil"
+            || die "pip failed. On Ubuntu or Debian: sudo apt install python3-psutil python3-ptyprocess python3-pil python3-cryptography"
     else
-        die "No pip. On Ubuntu or Debian: sudo apt install python3-psutil python3-ptyprocess python3-pil"
+        die "No pip. On Ubuntu or Debian: sudo apt install python3-psutil python3-ptyprocess python3-pil python3-cryptography"
     fi
 fi
 

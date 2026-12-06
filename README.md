@@ -13,8 +13,8 @@ your list, ring an alarm on your phone, or call you.
 ## What you need
 
 - Linux with systemd (tested on Ubuntu 24.04).
-- Python 3.12 or later, with `psutil`, `ptyprocess` and `Pillow`. On Ubuntu or Debian:
-  `sudo apt install python3-psutil python3-ptyprocess python3-pil`.
+- Python 3.12 or later, with `psutil`, `ptyprocess`, `Pillow` and `cryptography`. On Ubuntu or Debian:
+  `sudo apt install python3-psutil python3-ptyprocess python3-pil python3-cryptography`.
 - Node.js 20 or later, to build the web app.
 - [Claude Code](https://docs.claude.com/claude-code), installed and signed in. Your agents run on
   your own Claude account.
