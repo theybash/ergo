@@ -451,15 +451,23 @@ export default function Composer({
   /* OpenCode's whole list, free ones first, each marked. Until it comes, or if it never does,
      the short list above, which is all free. */
   const [ocList, setOcList] = useState(null)
+  /* An empty or failed answer asks again, a few times, instead of leaving the free list for good. */
+  const [ocTries, setOcTries] = useState(0)
   useEffect(function () {
-    if (!isOpenCode || ocList) return
+    if (!isOpenCode || ocList || ocTries > 4) return
+    let gone = false
+    let again = null
+    const retry = function () { if (!gone) again = setTimeout(function () { setOcTries(ocTries + 1) }, 15000) }
     opencodeModels().then(function (r) {
       const got = (r.models || []).slice().sort(function (a, b) {
         return (b.free - a.free) || a.name.localeCompare(b.name)
       })
+      if (gone) return
       if (got.length) setOcList(got)
-    }).catch(function () {})
-  }, [isOpenCode, ocList])
+      else retry()
+    }).catch(retry)
+    return function () { gone = true; clearTimeout(again) }
+  }, [isOpenCode, ocList, ocTries])
   const ocInfo = new Map((ocList || OPENCODE_MODELS.map(function (id) {
     return { id: id, name: modelLabel(id), free: true }
   })).map(function (m) { return [m.id, m] }))

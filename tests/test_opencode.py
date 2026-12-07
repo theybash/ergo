@@ -278,3 +278,19 @@ class InstructionTests(OpenCodeCase):
         note, claude = body["instructions"]
         assert "set_alarm" in Path(note).read_text()
         assert claude == str(Path(rec["cwd"]) / "CLAUDE.md")
+
+
+class ModelList(Case):
+    def test_an_empty_answer_keeps_the_last_good_list(self):
+        from unittest.mock import patch
+        import subprocess
+        good = json.dumps({"data": [{"providerID": "opencode-go", "id": "glm", "name": "GLM",
+                                     "cost": {"input": 1, "output": 2}}]}).encode()
+        empty = json.dumps({"data": []}).encode()
+        opencode._models.update(at=0.0, list=None)
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, good, b"")):
+            self.assertEqual(len(opencode.models()), 1)
+        opencode._models["at"] = 0.0
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, empty, b"")):
+            self.assertEqual([m["id"] for m in opencode.models()], ["opencode-go/glm"])
+        opencode._models.update(at=0.0, list=None)

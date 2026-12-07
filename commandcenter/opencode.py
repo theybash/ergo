@@ -317,6 +317,11 @@ def models():
             "name": m.get("name") or m.get("id"),
             "free": _free(m.get("cost"))}
            for m in data if isinstance(m, dict) and m.get("enabled") is not False]
+    if not got:
+        # OpenCode sometimes answers with an empty list. Kept, it hid every paid model for an hour
+        # and the picker fell back to its free ones. Empty counts as failed.
+        log.warning("OpenCode's model list came back empty")
+        return _models["list"] or []
     got.sort(key=lambda r: r["id"])
     _models.update(at=now, list=got)
     return got
