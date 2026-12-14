@@ -1,15 +1,9 @@
 # Ergo
 
-Ergo runs a small team of AI agents on your Linux laptop, and lets you work with them from your
+Ergo runs a team of AI agents on a server/laptop, and lets you work with them from your
 phone. An agent runs on Claude Code, on OpenAI's Codex CLI, or on OpenCode, and you can mix them
 in one team.
 
-Each agent is one conversation in its own folder, on the engine you chose for it. Ergo keeps them running, wakes them
-on a schedule, lets them hand work to each other, and shows them all in one console: in a browser
-on the laptop, or in the Ergo app on your Android phone. Agents can post to a feed, put tasks on
-your list, ring an alarm on your phone, or call you.
-
-**Linux only for now.** Mac and Windows are not supported yet.
 
 ## What you need
 
